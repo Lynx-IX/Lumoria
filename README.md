@@ -118,12 +118,17 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   `.lumatrx-playlist`, right-click a tile > *Export this look* saves one `.lumatrx-look`. *Import* adds the looks
   in such files to the end of your playlist (with their transitions and timing); a name you already use gets
   a number, so nothing is overwritten. Looks don't include sources, so they work on anyone's setup.
-- **Sources:** *Input* has the main source plus Source 2-4 (cameras, video files, images, screen capture).
-  **Make main** (the arrow key beside Source 2, 3 or 4) swaps that source with the main one - both keep running,
-  with their crop and person mask setting - and the new main source comes in with the sidebar's *Transitions*
-  setting (Dissolve or Grow over its time, or Cut). Put it on a MIDI pad: MIDI learn, then click the arrow.
+- **Sources:** *Input* has Source 1-4 (cameras, video files, images, screen capture).
+  - **Start from** (the top of the effect list, saved with each look): *Source 1* - the look starts from Source 1,
+    full frame (what every look did before) - or *Black*: the look starts empty and you place each source yourself
+    with Media Layers or source groups, any size and position. The chain's order is the stacking order: a layer
+    further down draws over the ones above it, and effects only touch what's above them.
+  - **Swap with Source 1** (the arrow key beside Source 2, 3 or 4) swaps that source with Source 1 - both keep
+    running, with their crop and AI mask setting - and the new Source 1 comes in with the sidebar's *Transitions*
+    setting (Dissolve or Grow over its time, or Cut). Put it on a MIDI pad: MIDI learn, then click the arrow.
+
   Filling Source 2-4 doesn't put it in the picture by itself: a Media Layer set to it does (or a group starting from
-  it, or Make main). Under each one the Input card says what shows it ("in the picture: Media Layer A") or "ready, not
+  it, or swapping it into Source 1). Under each one the Input card says what shows it ("in the picture: Media Layer A") or "ready, not
   in the picture" - a look can bring a Media Layer with it, so this tells you why a source appeared.
   Screens and windows capture at 30 or 60 fps. Capture uses DXGI desktop duplication (the same method as OBS's
   Display Capture: very little CPU), so a full 1440p screen keeps up at 60. Windows are captured *Behind others* (the
@@ -132,17 +137,23 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   falls back to an older, slower way) or *Fast* (cut from that screen capture, so anything over the window shows
   too, but the cheapest). The self-test reports whether fast capture works on a PC; where it doesn't, capture falls
   back to the older way (about 30 fps).
-  Add a *Media Layer* effect (Sources) to put one into the chain: Fill / Fit inside / Stretch, size, position
-  (Centre or Pick), rotation, rounded corners, neon border, and *Show: Person only (AI)* to place just the person
-  from that source (its own person mask). Fill + *Apply to: Background* puts a video behind you (that uses the
-  main source's mask: where *you* are); inside a group it can have its own effects. Sources are remembered
-  between launches.
+  Add a *Media Layer* effect (Sources) to put a source (1-4) into the chain: Fill / Fit inside / Stretch, size,
+  position (Centre or Pick), rotation, rounded corners, neon border, and *Show: Person / subject only (AI)* to place
+  just the person (or subject) from that source (its own mask). Fill + *Apply to: Background* puts a video behind
+  you; inside a group it can have its own effects. Source 1 as a layer is its picture as the frame shows it
+  (frame-shaped). Sources are remembered between launches.
   To give one video its own effects without touching anything else, set a group's *Start from* to that
-  source (Source 2-4): its effects then work on that video alone, and the group places the result in the
+  source (Source 1-4): its effects then work on that video alone, and the group places the result in the
   picture with Size / Fit / Position (Pick) / Rotate / Rounded / Border, like a Media Layer.
 - **AI masks and AI detection:** the AI finds the person in a source (the *person mask*). It changes nothing
   by itself; it's what the *Background* effect (replace or remove the background), every effect's *Apply to*,
   Tracers, Neon Edges' person outline, a source group's *Cut out person* and a Media Layer's *Person only* use.
+  - **The mask follows the picture:** whole-picture effects (Background, Apply to, outlines...) use one combined
+    mask - what the look starts from (Source 1's mask, or nothing on a black start), then each placed source's own
+    mask, put where its layer puts that source, in the chain's order. So every person or subject in the picture
+    counts, wherever its layer sits, and a layer on top covers the mask under it like it covers the picture. A source
+    whose mask is Off adds no person. On a black start the *Background* effect goes below the layers when you add
+    it, so it has someone to cut out.
   - Each source in the Input card has an **AI mask button** beside it, a small menu:
     - *Person* (the default): finds people, with the best edges for a person.
     - *Subject*: finds whatever the picture is about - a pet, an animal, an object (a guitar, a mug) or a person.

@@ -323,6 +323,9 @@ class SourceMask:
             o.release()
 
 
+SRC1 = 3   # a layer's source index for Source 1 (0-2 are Sources 2-4; 3 came last so older looks keep their choice)
+
+
 class Group:
     """A layer: runs its own effects on a copy of the picture, then blends the result back
     (with opacity, blend mode, apply-to and fades, like a single effect). With `source` set (0-2 = Source 2-4)
@@ -344,10 +347,15 @@ class Group:
         self.mod, self.needs_mask = MOD_OFF, False
         self.ping = []                           # its own ping-pong buffers, made by Pipeline
         self.src = None                          # the source copied to frame size (source groups)
-        self.source = -1                         # -1: the picture so far; 0-2: Source 2-4 on its own
+        self.source = -1                         # -1: the picture so far; 0-2: Source 2-4, 3: Source 1, on its own
         self.cutout = False                      # source groups: place only the person (that source's AI mask)
         self.size, self.centre, self.fit = 0.6, [0.5, 0.5], 1
         self.rotate, self.rounded, self.border = 0.0, 0.0, 0.0
+
+
+def source_index(layer):
+    """The source a placed layer shows: a source group's source, or a Media Layer's Source option."""
+    return layer.source if isinstance(layer, Group) else layer.opts[0]
 
 
 def walk(items):
@@ -403,9 +411,19 @@ class Pipeline:
         self.alpha_vao = ctx.vertex_array(self.alpha_prog, [])
         self.alpha_out = None              # (edge softness, matte middle) while an eraser makes the background transparent
         self.slot_masks = [None] * 3       # SourceMask per Source 2-4, made when a source group needs one
-        self.main_mask = None              # the texture on unit 3 this frame (the main camera's refined mask)
+        self.main_mask = None              # the texture on unit 3: the mask as the picture stands (see place_mask)
+        self.src1_mask = None              # Source 1's own refined mask (its Media Layers / groups cut out with it)
+        self.mask_wanted = False           # something uses the mask this frame (the App decides)
+        self.mask_place_prog = ctx.program(vertex_shader=E.VERT, fragment_shader=E.HEAD + E.MASK_PLACE)
+        for name, unit in (("u_tex", 0), ("u_cut", 12)):
+            set_u(self.mask_place_prog, name, unit)
+        self.mask_place_vao = ctx.vertex_array(self.mask_place_prog, [])
+        self.scene_masks = []
         self.full_mask = ctx.texture((1, 1), 1, bytes([255]))   # a source's mask switched off: all of it is "person"
-        self.mask_off = False              # the main source's Person mask is set to Off (Input card)
+        self.mask_off = False              # Source 1's AI mask is set to Off (Input card)
+        self.start_black = False           # the look starts from black, not Source 1 full frame (its sources are
+        #                                    all placed with Media Layers / source groups)
+        self.src1_live, self.src1_asp = 0.0, 16 / 9   # Source 1 as a layer source: has a picture; its aspect
         # two complete effect sets, so the outgoing look can keep running while the next one fades in
         # (extra copies made with Duplicate are appended to these, see new_copy)
         self.libs = [[Effect(ctx, s) for s in E.EFFECTS] for _ in range(2)]
@@ -473,6 +491,10 @@ class Pipeline:
         self.ping_out = [Target(self.ctx, w, h) for _ in range(2)]   # for the outgoing look
         self.clean = Target(self.ctx, w, h)  # the untouched feed, available to every effect
         self.out = Target(self.ctx, w, h)
+        if getattr(self, "black", None):
+            self.black.release()
+        self.black = Target(self.ctx, w, h)   # a look's starting picture when it starts from black
+        self.black.fbo.clear(0.0, 0.0, 0.0, 1.0)
         # what feedback effects (u_prev) see of the last frame: the output, or, when an effect is marked
         # "keep out of trails", the picture just before it (written to one buffer while the other is read)
         for t in getattr(self, "fb", []):
@@ -785,6 +807,8 @@ class Pipeline:
                 self.src_fade = None
         set_u(p, "u_xf", xf)
         self.src_vao.render(vertices=3)
+        # Source 1 as a layer source is this untouched feed, so it's frame-shaped
+        self.src1_live, self.src1_asp = (1.0 if use_tex else 0.0), W / H
 
         # effect chain; u_prev is last frame's output for feedback effects
         self.clean.tex.use(2)
@@ -805,14 +829,14 @@ class Pipeline:
                 sm.tex, sm.i, sm.fresh = self.refine_into(sm.raw, sm.refs, sm.i, sm.fresh, sm.frame.tex)
                 self.grab_slot_small(sm, sm.frame.tex)
         if self.mask_off:
-            self.main_mask = self.full_mask
+            self.src1_mask = self.full_mask
             self.ref_fresh = True
         elif self.mask_active:
-            self.main_mask = self.refine_mask()
+            self.src1_mask = self.refine_mask()
         else:
-            self.main_mask = self.mask_tex
+            self.src1_mask = self.mask_tex
             self.ref_fresh = True
-        self.main_mask.use(3)
+        self.start_mask()
         (self.fb[1 - self.fb_w].tex if self.fb_ready else self.out.tex).use(1)
         self.fb_taken = False
         for i, tex in enumerate(self.media_tex):
@@ -837,13 +861,16 @@ class Pipeline:
                 f.xf_keep = False
             self.outgoing = og = None
         grow = og is not None and og["style"] == 1
-        inp = self.run_chain(self.order, self.clean.tex, self.ping, ease(p) if grow else 1.0)
+        start = self.black.tex if self.start_black else self.clean.tex
+        inp = self.run_chain(self.order, start, self.ping, ease(p) if grow else 1.0)
         self.fb_ready = self.fb_taken
         if self.fb_taken:
             self.fb_w = 1 - self.fb_w
 
         if og:   # look crossfade: the outgoing look still runs, and the two pictures are mixed
-            old = self.run_chain(og["order"], self.clean.tex, self.ping_out, 1 - ease(p) if grow else 1.0)
+            self.start_mask()   # (its own layers place their masks from the start again)
+            old = self.run_chain(og["order"], self.black.tex if og.get("black") else self.clean.tex, self.ping_out,
+                                 1 - ease(p) if grow else 1.0)
             self.out.fbo.use()
             inp.use(0)
             old.use(4)
@@ -865,7 +892,8 @@ class Pipeline:
         """Swap in a look built from the other effect set, while the current one keeps running and fades out.
         If a crossfade was still running, its outgoing look is simply dropped: its effect set is the one
         new_order was just built on, so those effects must not be touched here."""
-        self.outgoing = dict(order=[f for f in self.order if not f.removing], start=t, dur=seconds, style=style)
+        self.outgoing = dict(order=[f for f in self.order if not f.removing], start=t, dur=seconds, style=style,
+                             black=self.start_black)
         self.order = new_order
 
     @staticmethod
@@ -923,9 +951,11 @@ class Pipeline:
         work.tex.use(5)
         self.comb_vao.render(vertices=3)
 
-    def run_chain(self, items, inp, ping, scale=1.0):
+    def run_chain(self, items, inp, ping, scale=1.0, frame=True):
         """Run a list of effects/groups over inp, ping-ponging between the two targets; returns the result.
-        scale multiplies every effect's amount (look crossfades use it for Grow)."""
+        scale multiplies every effect's amount (look crossfades use it for Grow). frame: this chain works on the
+        frame (not inside a source group, whose effects work on that source's own picture), so the layers in it
+        add their sources' masks to the frame's mask (place_mask)."""
         W, H = self.size
         fr = self._frame
         t, dt, level = fr["t"], fr["dt"], fr["level"]
@@ -952,9 +982,16 @@ class Pipeline:
                 if not f.ping:
                     self.alloc_group(f)
                 f.live = fade
-                if f.source >= 0:   # start from that source alone, stretched to the frame
+                if f.source == SRC1:   # start from Source 1 alone (the untouched feed), with its own mask
+                    live, asp = self.src1_live, self.src1_asp
+                    res = self.run_chain(f.children, self.clean.tex, f.ping, scale, frame=False)
+                    prog, vao = self.place_prog, self.place_vao
+                    cut = bool(f.cutout and self.mask_active and not self.mask_off)
+                    (self.src1_mask if cut else self.blank).use(12)
+                elif f.source >= 0:   # start from that source alone, stretched to the frame
                     slot = f.source
                     live = self.media_live[slot] and self.media_tex[slot] is not None
+                    asp = self.media_asp[slot]
                     f.src.fbo.use()
                     (self.media_tex[slot] if live else self.blank).use(0)
                     set_u(self.copy_prog, "u_tex", 0)
@@ -962,11 +999,12 @@ class Pipeline:
                     sm = self.slot_masks[slot]
                     # this source's own person mask, for its group's effects and Cut out (off: all "person")
                     (sm.tex if sm and sm.active and sm.tex else self.full_mask).use(3)
-                    res = self.run_chain(f.children, f.src.tex, f.ping, scale)
+                    res = self.run_chain(f.children, f.src.tex, f.ping, scale, frame=False)
                     self.main_mask.use(3)
                     prog, vao = self.place_prog, self.place_vao
                     cut = bool(f.cutout and sm and sm.active and sm.tex)
                     (sm.tex if cut else self.blank).use(12)
+                if f.source >= 0:   # placed in the picture like a Media Layer
                     set_u(prog, "u_cut_on", 1.0 if cut else 0.0)
                     set_u(prog, "u_res", (W, H))
                     set_u(prog, "u_amt", f.size)
@@ -975,10 +1013,10 @@ class Pipeline:
                     set_u(prog, "u_p1", f.rounded)
                     set_u(prog, "u_p2", f.border)
                     set_u(prog, "u_opt1", f.fit)
-                    set_u(prog, "u_masp", (self.media_asp[slot],) * 3)
-                    set_u(prog, "u_mlive", (1.0 if live else 0.0,) * 3)
+                    set_u(prog, "u_masp", (asp,) * 4)
+                    set_u(prog, "u_mlive", (1.0 if live else 0.0,) * 4)
                 else:
-                    res = self.run_chain(f.children, inp, f.ping, scale)
+                    res = self.run_chain(f.children, inp, f.ping, scale, frame)
                     prog, vao = self.group_prog, self.group_vao
                 ping[pi].fbo.use()
                 inp.use(0)
@@ -989,6 +1027,8 @@ class Pipeline:
                 vao.render(vertices=3)
                 if id(f) in claims:
                     self.layer_add(claims[id(f)], inp, ping[pi].tex)
+                if f.source >= 0 and frame and self.mask_wanted:
+                    self.place_mask(f)
                 inp, pi = ping[pi].tex, pi ^ 1
                 continue
             lv = self.level_of(f, t) if self.level_of and f.mod == MOD_AUDIO else level
@@ -1026,13 +1066,17 @@ class Pipeline:
                 self.run_mesh(f, (W, H), dt, lv)
             dst.fbo.use()
             f.apply_uniforms(f.prog, (W, H), dt, lv, self.beat)
-            set_u(f.prog, "u_masp", tuple(self.media_asp))
-            set_u(f.prog, "u_mlive", tuple(self.media_live))
+            set_u(f.prog, "u_masp", self.layer_asp())
+            set_u(f.prog, "u_mlive", self.layer_live())
             set_u(f.prog, "u_plate_on", 1.0 if self.plate else 0.0)
-            if f.id.startswith("media_"):   # Show: Person only - its source's own mask
-                sm = self.slot_masks[f.opts[0]]
-                cut = f.opts[2] == 1 and sm is not None and sm.active and sm.tex is not None
-                (sm.tex if cut else self.blank).use(12)
+            if f.id.startswith("media_"):   # Show: Person / subject only - its source's own mask
+                if f.opts[0] == SRC1:
+                    cut = f.opts[2] == 1 and self.mask_active and not self.mask_off
+                    (self.src1_mask if cut else self.blank).use(12)
+                else:
+                    sm = self.slot_masks[f.opts[0]]
+                    cut = f.opts[2] == 1 and sm is not None and sm.active and sm.tex is not None
+                    (sm.tex if cut else self.blank).use(12)
                 set_u(f.prog, "u_cut_on", 1.0 if cut else 0.0)
             set_u(f.prog, "u_mix", fade * f.opacity)
             set_u(f.prog, "u_blend", 0 if lay else f.blend)
@@ -1045,8 +1089,80 @@ class Pipeline:
                 self.layer_combine(f, inp, dst, ping[pi])
             if id(f) in claims:
                 self.layer_add(claims[id(f)], inp, ping[pi].tex, f.cat in ("Overlay", "Audio"))
+            if frame and self.mask_wanted and f.id.startswith("media_"):
+                self.place_mask(f)
             inp, pi = ping[pi].tex, pi ^ 1
         return inp
+
+    def placed_layers(self, items=None):
+        """The Media Layers and source groups that put a source in the picture, in the chain's order (inside groups
+        that work on the picture so far too, but not inside a source group: those land on that source's own picture)."""
+        for it in (self.order if items is None else items):
+            if it.mix <= 0:
+                continue
+            if isinstance(it, Group):
+                if it.source >= 0:
+                    yield it
+                else:
+                    yield from self.placed_layers(it.children)
+            elif it.id.startswith("media_"):
+                yield it
+
+    def start_mask(self):
+        """The mask as a look starts: Source 1's, or nothing when it starts from black. The layers then add theirs
+        as the chain runs (place_mask)."""
+        self.main_mask = (self.blank if self.start_black else self.src1_mask) if self.mask_wanted else self.src1_mask
+        self.main_mask.use(3)
+
+    def place_mask(self, it):
+        """The mask follows the picture: after a Media Layer / source group has put its source in the picture, its
+        source's own mask goes where it put that source (same box, fit, rotation, corners), over the mask so far -
+        so every person / subject in the picture counts wherever its layer sits, a layer covers the mask under it
+        like it covers the picture, and each effect sees the mask as the picture stands at its place in the chain."""
+        if isinstance(it, Group):
+            src, size, centre, rot_, rounded, fit, cut = (it.source, it.size, it.centre, it.rotate, it.rounded,
+                                                           it.fit, it.cutout)
+        else:
+            src, size, centre, rot_, rounded, fit, cut = (it.opts[0], it.live, it.centre, it.pvals[0], it.pvals[1],
+                                                           it.opts[1], it.opts[2] == 1)
+        if src == SRC1:
+            live, asp = self.src1_live, self.src1_asp
+            mask = self.src1_mask if (self.mask_active and not self.mask_off) else None
+        else:
+            live = self.media_live[src] if self.media_tex[src] is not None else 0.0
+            asp, sm = self.media_asp[src], self.slot_masks[src]
+            mask = sm.tex if (sm and sm.active and sm.tex) else None
+        if len(self.scene_masks) != 2 or self.scene_masks[0].tex.size != self.size:
+            for t in self.scene_masks:
+                t.release()
+            self.scene_masks = [Target(self.ctx, *self.size) for _ in range(2)]
+        out = self.scene_masks[1] if self.main_mask is self.scene_masks[0].tex else self.scene_masks[0]
+        prog, (W, H) = self.mask_place_prog, self.size
+        out.fbo.use()
+        self.main_mask.use(0)
+        (mask or self.blank).use(12)
+        set_u(prog, "u_has", 1.0 if mask else 0.0)
+        set_u(prog, "u_cut_on", 1.0 if cut else 0.0)
+        set_u(prog, "u_mix", ease(it.mix) * it.opacity)
+        set_u(prog, "u_tw", tuple(it.tw))   # Apply to: a layer behind you (Background) doesn't cover you
+        set_u(prog, "u_res", (W, H))
+        set_u(prog, "u_amt", size)
+        set_u(prog, "u_centre", tuple(centre))
+        set_u(prog, "u_p0", rot_)
+        set_u(prog, "u_p1", rounded)
+        set_u(prog, "u_opt1", fit)
+        set_u(prog, "u_masp", (asp,) * 4)
+        set_u(prog, "u_mlive", (live,) * 4)
+        self.mask_place_vao.render(vertices=3)
+        self.main_mask = out.tex
+        self.main_mask.use(3)
+
+    def layer_asp(self):
+        """Aspect of each layer source, in the shaders' order: Sources 2-4, then Source 1."""
+        return tuple(self.media_asp) + (self.src1_asp,)
+
+    def layer_live(self):
+        return tuple(self.media_live) + (self.src1_live,)
 
     def scene_target(self, w, h):
         """The shared 3D scene: a multisampled colour + depth target to draw into, resolved into a mipmapped
@@ -1077,7 +1193,7 @@ class Pipeline:
         sc["ms"].clear(0.0, 0.0, 0.0, 0.0, depth=1.0)
         f.apply_uniforms(prog, size, dt, level, self.beat)
         set_u(prog, "u_fog", m["fog"])
-        set_u(prog, "u_mlive", tuple(self.media_live))
+        set_u(prog, "u_mlive", self.layer_live())
         set_u(prog, "u_plate_on", 1.0 if self.plate else 0.0)
         if m["add"]:   # light that adds up: no depth sorting needed
             ctx.enable(moderngl.BLEND)
@@ -1354,8 +1470,8 @@ class App:
                 self.flash(f"Source {target + 2} is now showing in {', '.join(users)}", 4)
 
     def slot_users(self, slot):
-        """The names of what's showing Source 2-4 (slot 0-2) in the chain: Media Layers set to it, groups starting
-        from it (only the ones that are on)."""
+        """The names of what's showing a source in the chain (slot 0-2 = Source 2-4, SRC1 = Source 1): Media Layers
+        set to it, groups starting from it (only the ones that are on)."""
         names = []
         for f in walk(self.pipe.order):
             if f.removing or not f.on:
@@ -1371,11 +1487,11 @@ class App:
         return (self.source, self.source_desc) if target == "main" else (self.extra[target], self.extra_desc[target])
 
     def media_slots_used(self):
-        """Which of Sources 2-4 a Media Layer in the chain is showing."""
+        """Which of Sources 2-4 a Media Layer in the chain is showing (Source 1 always runs)."""
         return ({f.opts[0] for f in walk(self.pipe.order)
                  if not isinstance(f, Group) and f.id.startswith("media_") and not f.removing and f.on}
                 | {g.source for g in walk(self.pipe.order)
-                   if isinstance(g, Group) and g.source >= 0 and not g.removing and g.on})
+                   if isinstance(g, Group) and g.source >= 0 and not g.removing and g.on}) - {SRC1}
 
     def refresh_windows(self, t):
         if t - self.windows_t > 1.0:
@@ -1628,8 +1744,15 @@ class App:
         if self.pipe.container_of(f) is not dest:
             if self.pipe.container_of(f) is None:
                 f.mix = 0.0
-            # the eraser sets the stage (new background), so everything else should run after it
-            self.pipe.move_item(f, dest, 0 if f.place_first else None)
+            # the eraser sets the stage (new background), so everything else should run after it - but after the
+            # layers that place the sources, so it has someone to cut out (a look starting from black has only those)
+            at = None
+            if f.place_first:
+                at = 0
+                for k, it in enumerate(dest):
+                    if not it.removing and (it.source >= 0 if isinstance(it, Group) else it.id.startswith("media_")):
+                        at = k + 1
+            self.pipe.move_item(f, dest, at)
         f.on, f.removing = True, False
 
     # --- unexpected closes
@@ -2234,6 +2357,8 @@ class App:
             return
         data = dict(version=2, band=self.band, gain=self.gain,
                     effects=[self.item_to_dict(f) for f in self.pipe.order if not f.removing])
+        if self.pipe.start_black:
+            data["start"] = "black"
         if self.timeline:
             data["timeline"] = self.timeline
         save_json(os.path.join(PRESET_DIR, name + ".json"), data)
@@ -2805,6 +2930,7 @@ class App:
                 if it.id in old_by_id:   # keep animations (spin, zoom...) continuous
                     it.clock = old_by_id[it.id].clock
         p.crossfade_to(chain, style, seconds, glfw.get_time())
+        p.start_black = data.get("start") == "black"   # (the outgoing look keeps its own start)
         self.band, self.gain = data.get("band", self.band), data.get("gain", self.gain)
         self.picking = None
         self.auto_progress = 0.0
@@ -2840,6 +2966,7 @@ class App:
                     mask=dict(quality=self.mask_quality, refine=p.refine, stability=p.stability,
                               plate=p.plate_strength, plate_delay=self.plate_delay), spout=self.spout is not None,
                     effects=[self.item_to_dict(f) for f in p.order if not f.removing],
+                    **({"start": "black"} if p.start_black else {}),
                     **({"timeline": self.timeline} if self.timeline else {}))
 
     def save_session(self):
@@ -2930,6 +3057,7 @@ class App:
         for f in leaving:
             self.remove_effect(f)
         self.pipe.order = chain + leaving   # leaving ones fade out at the bottom, then drop
+        self.pipe.start_black = data.get("start") == "black"
         band = data.get("band", self.band)
         self.band = band if band in A.SOURCE_KEYS else self.band
         self.gain = float(data.get("gain", self.gain))
@@ -2942,11 +3070,16 @@ class App:
             when = getattr(f, "mask_when", None) or []
             if when and isinstance(when[0], int):   # one (option, choices) pair, or a list of them
                 when = [when]
+            if f.id.startswith("media_") and f.opts[0] == SRC1 and f.opts[2] == 1:
+                return True   # a Media Layer showing only the person / subject from Source 1
             return any(f.opts[i] in choices for i, choices in when)
+
+        def group_uses(g):   # a group from Source 1 cutting out its person / subject
+            return isinstance(g, Group) and g.source == SRC1 and g.cutout
         items = list(walk(self.pipe.order))
         if self.pipe.outgoing:   # a look still fading out may be using it too
             items += list(walk(self.pipe.outgoing["order"]))
-        return any(f.mix > 0 and uses_mask(f) for f in items)
+        return any(f.mix > 0 and (group_uses(f) or uses_mask(f)) for f in items)
 
     def set_mask_quality(self, idx):
         self.mask_quality = idx
@@ -2994,11 +3127,14 @@ class App:
                                                       else (it.mask_when or [])))
         need = set()
         for g in walk(self.pipe.order):
-            if isinstance(g, Group) and g.source >= 0 and g.on and not g.removing and (
+            if isinstance(g, Group) and 0 <= g.source < SRC1 and g.on and not g.removing and (
                     g.cutout or any(not isinstance(c, Group) and c.on and uses(c) for c in walk(g.children))):
                 need.add(g.source)
             elif not isinstance(g, Group) and g.id.startswith("media_") and g.on and not g.removing and g.opts[2] == 1:
                 need.add(g.opts[0])   # a Media Layer showing only the person from its source
+        if self.pipe.mask_wanted:   # the combined mask: every placed source's own mask
+            need |= {source_index(it) for it in self.pipe.placed_layers()}
+        need.discard(SRC1)   # Source 1's mask is the main one (see mask_needed)
         need -= {slot for slot in range(3) if mask_kind(self.extra_desc[slot]) is None}   # AI mask: Off
         p = self.pipe
         for slot in range(3):
@@ -3029,7 +3165,11 @@ class App:
         bring in its newest mask."""
         kind = mask_kind(self.source_desc)
         self.pipe.mask_off = kind is None
-        self.pipe.mask_active = not self.pipe.mask_off and self.mask_needed()
+        p = self.pipe
+        p.mask_wanted = self.mask_needed()
+        # Source 1's own mask: wanted when the look starts from it, or a layer places it
+        shown = not p.start_black or any(source_index(it) == SRC1 for it in p.placed_layers())
+        p.mask_active = not p.mask_off and p.mask_wanted and shown
         if not self.pipe.mask_active:
             return None
         if self.segmenter is not None and self.segmenter.kind != kind:   # switched Person <-> Subject

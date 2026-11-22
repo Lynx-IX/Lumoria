@@ -2160,7 +2160,7 @@ def source_picker(app, target, desc, src):
         how = "a cut" if app.pipe.transition == 2 else \
             f"{style.lower()}, {amount_text(app.pipe.trans_time, app.pipe.trans_unit)}"
         if icon_button(fa.ICON_FA_ARROW_UP_FROM_BRACKET, f"main{target}", CYAN,
-                       f"Make main: Source {target + 2} becomes the main source and the main one moves here\n"
+                       f"Swap with Source 1: Source {target + 2} becomes Source 1 and Source 1 moves here\n"
                        f"(both keep running). It comes in with the Transitions setting: {how}.\n"
                        "MIDI learn, then click this, to put it on a pad.") and not app.midi_learn:
             app.make_main(target)
@@ -2200,8 +2200,10 @@ def source_picker(app, target, desc, src):
         imgui.dummy(V(sc(LABEL_W) - 8, 0))
         imgui.same_line()
         imgui.text_colored(DIM, f"receiving {src.fps:.0f} fps")
-    if target != "main":   # what puts this source in the picture (nothing: it's ready, but not shown)
-        users = app.slot_users(target)
+    # what puts this source in the picture (nothing: it's ready, but not shown). Source 1: only said when the look
+    # starts from black (otherwise the look starts from it, as always)
+    if target != "main" or app.pipe.start_black:
+        users = app.slot_users(3 if target == "main" else target)
         imgui.dummy(V(sc(LABEL_W) - 8, 0))
         imgui.same_line()
         if users:
@@ -2213,7 +2215,7 @@ def source_picker(app, target, desc, src):
             imgui.text_colored(alpha(DIM, .7), "ready, not in the picture")
             if imgui.is_item_hovered():
                 imgui.set_tooltip("Nothing shows this source yet. To use it: add a Media Layer effect (Sources) set to\n"
-                                  "it, start a group from it, or make it the main source (the arrow key).")
+                                  "it, start a group from it, or swap it into Source 1 (the arrow key).")
 
 
 def person_mask_running(app, target):
@@ -2246,7 +2248,7 @@ def person_mask_button(app, target, desc):
     value = desc.get("mask") if desc.get("mask") in ("subject", "off") else None
     _, icon, title, _ = next(k for k in MASK_KINDS if k[0] == value)
     running = value != "off" and person_mask_running(app, target)
-    name = "the main source" if target == "main" else f"Source {target + 2}"
+    name = "Source 1" if target == "main" else f"Source {target + 2}"
     seg = source_segmenter(app, target)
     slow = running and seg is not None and seg.slow()
     state = "Off" if value == "off" else ("running now" if running else "idle, nothing needs it yet")
@@ -2276,7 +2278,7 @@ def mask_status(app):
     """Settings > AI detection: each source's mask that's running, how long a mask takes, and - only when one can't
     keep up on this computer - a note with a way out (never a switch made behind the user's back). Only the cut-out
     edge lags when it's slow; the picture and the effects stay smooth."""
-    rows = [("main", "Main", app.source_desc)] + [(s, f"Source {s + 2}", app.extra_desc[s]) for s in range(3)]
+    rows = [("main", "Source 1", app.source_desc)] + [(s, f"Source {s + 2}", app.extra_desc[s]) for s in range(3)]
     shown = False
     for target, name, desc in rows:
         seg = source_segmenter(app, target)
@@ -2307,7 +2309,7 @@ def mask_status(app):
 
 
 def input_section(app):
-    label("Main")
+    label("Source 1")
     source_picker(app, "main", app.source_desc, app.source)
     for slot in range(3):
         label(f"Source {slot + 2}")
@@ -2503,6 +2505,7 @@ def effects_section(app):
         S.open_lib = False
         imgui.open_popup("library")
     library_popup(app)
+    start_from_row(app)
 
     if not any(not f.removing for f in app.pipe.order):
         imgui.spacing()
@@ -2513,6 +2516,39 @@ def effects_section(app):
         outline_view(app)
     else:
         draw_items(app, app.pipe.order, top=True)
+
+
+def start_from_row(app):
+    """What the look's chain starts from: Source 1 full frame (as looks always did), or black - then every source
+    is placed with Media Layers / source groups, in the chain's order. Saved with the look."""
+    imgui.spacing()
+    label("Start from")
+    p = app.pipe
+    i = segmented("startfrom", ("Source 1", "Black"), 1 if p.start_black else 0, CYAN)
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("What this look starts from, before its first effect:\n"
+                          "Source 1: its picture, full frame.\n"
+                          "Black: nothing - place each source yourself with a Media Layer (Sources) or a group\n"
+                          "that starts from a source, sized and positioned anywhere; the chain's order is the\n"
+                          "stacking order. Saved with the look.")
+    p.start_black = i == 1
+    if p.start_black and not any(
+            not f.removing and f.on and ((f.id.startswith("media_") if not is_group(f) else f.source >= 0))
+            for f in walk_items(p.order)):
+        label("")
+        imgui.text_colored(AMBER, "Add a Media Layer (Sources) to show a source.")
+
+
+# a layer's Source choice, shown in order 1-4; the stored index keeps Source 1 last (3) so older looks keep theirs
+LAYER_SOURCES = [(3, "Source 1"), (0, "Source 2"), (1, "Source 3"), (2, "Source 4")]
+
+
+def layer_source_combo(uid, value, with_picture=False):
+    """A combo for a layer's source in display order; returns the stored value (-1: the picture so far)."""
+    rows = ([(-1, "Picture so far")] if with_picture else []) + LAYER_SOURCES
+    cur = next((k for k, (v, _n) in enumerate(rows) if v == value), 0)
+    _, cur = imgui.combo(uid, cur, [n for _v, n in rows])
+    return rows[cur][0]
 
 
 def outline_flat(items, depth=0, top=True):
@@ -3240,11 +3276,10 @@ def group_card(app, g, i, container, show_children=True):
         label("Name")
         _, g.name = imgui.input_text("##name", g.name)
         label("Start from")
-        _, src = imgui.combo("##from", g.source + 1, ["Picture so far", "Source 2", "Source 3", "Source 4"])
-        g.source = src - 1
+        g.source = layer_source_combo("##from", g.source, with_picture=True)
         if imgui.is_item_hovered():
             imgui.set_tooltip("Picture so far: the group's effects work on everything above it.\n"
-                              "Source 2-4: they work on that video alone, which is then placed in the\n"
+                              "Source 1-4: they work on that video alone, which is then placed in the\n"
                               "picture as a layer, so nothing else is touched.")
         if g.source >= 0:
             label("")
@@ -3252,7 +3287,7 @@ def group_card(app, g, i, container, show_children=True):
             if imgui.is_item_hovered():
                 imgui.set_tooltip("Place only the person from this source, not the whole picture\n"
                                   "(its own AI mask; effects in this group that use the mask use it too)")
-            if app.extra_desc[g.source].get("kind", "none") == "none":
+            if g.source < 3 and app.extra_desc[g.source].get("kind", "none") == "none":
                 imgui.text_colored(AMBER, f"Pick a video for Source {g.source + 2} in the Input card.")
             label("Size")
             _, g.size = slider_float("##gsize", g.size, 0.0, 1.0, "%.2f")
@@ -3645,7 +3680,10 @@ def effect_body(app, f):
     for j, (name, choices, _default) in enumerate(f.options):
         label(name)
         imgui.begin_disabled(app.midi_learn)
-        _, f.opts[j] = imgui.combo(f"##opt{j}", f.opts[j], choices)
+        if f.id.startswith("media_") and j == 0:   # Source: listed 1-4
+            f.opts[j] = layer_source_combo(f"##opt{j}", f.opts[j])
+        else:
+            _, f.opts[j] = imgui.combo(f"##opt{j}", f.opts[j], choices)
         imgui.end_disabled()
         midi_spot(app, (f.id, f"opt{j}"))
         if choices[f.opts[j]] == "Custom":   # the effect's own colours
@@ -3832,7 +3870,7 @@ def mask_section(app):
     plate_controls(app)
     seg = app.segmenter
     if p.mask_off:
-        imgui.text_colored(AMBER, "Off for the main source (its mask button in the Input card).")
+        imgui.text_colored(AMBER, "Off for Source 1 (its mask button in the Input card).")
     elif not p.mask_active:
         imgui.text_colored(DIM, "Main: off until an effect needs it (Background, Tracers,\nperson outline, Apply to).")
     elif seg and seg.error:
@@ -4074,7 +4112,7 @@ def crop_editor(app, avail, margin):
                     f"{int((x1 - x0) * tw)} x {int((y1 - y0) * th)}")
     # header bar: what's being cropped, and the buttons
     imgui.set_cursor_screen_pos(V(origin.x + margin, origin.y + sc(8)))
-    name = "Main" if target == "main" else f"Source {target + 2}"
+    name = "Source 1" if target == "main" else f"Source {target + 2}"
     imgui.align_text_to_frame_padding()
     imgui.text_colored(MAGENTA, f"{fa.ICON_FA_CROP_SIMPLE}  Crop {name}: drag a box over the part to keep")
     imgui.same_line(0, sc(16))

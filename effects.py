@@ -119,9 +119,10 @@ float maskAt(vec2 uv){ return texture(u_mask, uv).r; }
 uniform sampler2D u_m0, u_m1, u_m2;          // extra sources (Source 2-4)
 uniform sampler2D u_plate;                   // the captured empty room (clean plate), if u_plate_on
 uniform float u_plate_on;
-uniform vec3 u_masp, u_mlive;                // their aspect ratios, and 1 where a source has a picture
+uniform vec4 u_masp, u_mlive;                // their aspect ratios, and 1 where a source has a picture
+// s: 0-2 = Source 2-4, 3 = Source 1 (its picture as the frame shows it: the untouched feed, frame-shaped)
 vec3 media(int s, vec2 uv){ return s == 0 ? texture(u_m0, uv).rgb : s == 1 ? texture(u_m1, uv).rgb
-                                                                        : texture(u_m2, uv).rgb; }
+                                 : s == 2 ? texture(u_m2, uv).rgb : texture(u_clean, uv).rgb; }
 float hash(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
 float lum(vec3 c){ return dot(c, vec3(.299,.587,.114)); }
 vec2 mirrorWrap(vec2 uv){ return 1. - abs(mod(uv, 2.) - 1.); }
@@ -338,7 +339,7 @@ _CAT = {
     "cutout": "Cutout", "media_a": "Sources", "media_b": "Sources", "media_c": "Sources",
 }
 
-# Media Layer: puts Source 2/3/4 into the chain as a box (fill / fit / stretch), placed with the centre,
+# Media Layer: puts a source (2-4, or 1: its option index 3, so older looks keep their choice) into the chain as a box (fill / fit / stretch), placed with the centre,
 # sized by the amount, with rotation, rounded corners and a neon border.
 MEDIA_LAYER = """
 uniform sampler2D u_cut;   // Show: Person only - that source's own person mask, in the source's picture space
@@ -348,8 +349,8 @@ float sdRoundBox(vec2 p, vec2 b, float r){ vec2 q = abs(p) - b + r;
 void main(){
   vec3 base = tx(v_uv).rgb;
   int s = u_opt0;
-  float live = s == 0 ? u_mlive.x : (s == 1 ? u_mlive.y : u_mlive.z);
-  float sa = s == 0 ? u_masp.x : (s == 1 ? u_masp.y : u_masp.z);   // source aspect (w/h)
+  float live = u_mlive[s];
+  float sa = u_masp[s];   // source aspect (w/h)
   float oa = u_res.x/u_res.y;
   vec2 p = rot(radians(u_p0)) * ((v_uv - u_centre) * vec2(oa, 1.));   // screen space, in frame heights
   float size = mix(.08, 1., clamp(u_amt, 0., 1.));
@@ -397,6 +398,37 @@ void fx_main(){
   o = vec4(col + vec3(0., .94, 1.)*glow, 1.); }"""
 
 
+# The combined mask: "the person" in the whole picture, built layer by layer in the chain's order. Each Media Layer /
+# source group puts its source's own mask (u_cut, in the source's picture space) where it places that source - same
+# box, fit, rotation and corners as MEDIA_LAYER - over the mask so far (u_tex): inside the box the layer is what you
+# see, so its mask replaces what was under it. u_cut_on: the layer shows only the person (outside the person it
+# covers nothing); u_has: its source's mask is running (0: Off, the layer adds no person); u_mix its fade x opacity.
+MASK_PLACE = """
+uniform sampler2D u_cut;
+uniform float u_cut_on, u_has, u_mix;
+uniform vec3 u_tw;   // the layer's Apply to (All / Subject / Background): it only covers where it draws
+float sdRoundBox(vec2 p, vec2 b, float r){ vec2 q = abs(p) - b + r;
+  return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
+void main(){
+  float below = texture(u_tex, v_uv).r;
+  float applies = clamp(u_tw.x + u_tw.y*below + u_tw.z*(1. - below), 0., 1.);
+  float live = u_mlive.x, sa = u_masp.x, oa = u_res.x/u_res.y;
+  vec2 p = rot(radians(u_p0)) * ((v_uv - u_centre) * vec2(oa, 1.));
+  float size = mix(.08, 1., clamp(u_amt, 0., 1.));
+  vec2 hb = vec2(oa, 1.) * .5 * size;
+  if (u_opt1 == 1) hb = sa > oa ? vec2(oa, oa/sa)*.5*size : vec2(sa, 1.)*.5*size;
+  vec2 q = p / (2.*hb) + .5;
+  if (u_opt1 == 0) {
+    float ba = hb.x/hb.y;
+    if (sa > ba) q.x = (q.x - .5)*ba/sa + .5; else q.y = (q.y - .5)*sa/ba + .5;
+  }
+  float sd = sdRoundBox(p, hb, u_p1*min(hb.x, hb.y));
+  float px = 1.5/u_res.y;
+  float m = texture(u_cut, clamp(q, 0., 1.)).r * u_has;
+  float cover = smoothstep(px, -px, sd) * live * u_mix * applies * mix(1., smoothstep(.3, .7, m), u_cut_on);
+  o = vec4(vec3(mix(below, m, cover)), 1.); }"""
+
+
 # Transparent output (Background Eraser > Transparent): alpha = the person, plus any light effects added around
 # them (glows, particles, flares count as visible in proportion to their brightness), for Spout. u_soft / u_mid
 # are the eraser's Edge and Shrink / grow.
@@ -412,7 +444,7 @@ void main(){
 def _media(letter, default_source):
     return dict(id=f"media_{letter.lower()}", name=f"Media Layer {letter}", amt=.35, amt_label="Size", center=True,
                 params=[("Rotate", 0., -180., 180., "%.0f deg"), ("Rounded", 0.), ("Neon border", 0.)],
-                options=[("Source", ["Source 2", "Source 3", "Source 4"], default_source),
+                options=[("Source", ["Source 2", "Source 3", "Source 4", "Source 1"], default_source),
                          ("Fit", ["Fill frame", "Fit inside", "Stretch"], 1),
                          ("Show", ["Whole picture", "Person / subject only (AI)"], 0)],
                 code=MEDIA_LAYER)
@@ -1887,7 +1919,8 @@ void main(){
     # ---- Cutout
     dict(id="silfill", name="Silhouette Fill", amt=1., amt_label="Fill", mask=True, speed=True,
          params=[("Edge glow", .5), ("Pattern scale", .5)],
-         options=[("Fill with", ["Gradient", "Plasma", "Stripes", "Starfield", "Source 2", "Source 3", "Source 4"], 1),
+         options=[("Fill with", ["Gradient", "Plasma", "Stripes", "Starfield", "Source 2", "Source 3", "Source 4",
+                                "Source 1"], 1),
                   ("Fill", ["Subject", "Background"], 0),
                   ("Colour", PALETTES, 5),
                   ("Colour motion", COLOUR_MOTION, 1)],
@@ -1920,8 +1953,8 @@ vec3 fillCol(vec2 uv, vec3 src){
     return c;
   }
   int s = f - 4;
-  float live = s == 0 ? u_mlive.x : (s == 1 ? u_mlive.y : u_mlive.z);
-  float sa = s == 0 ? u_masp.x : (s == 1 ? u_masp.y : u_masp.z);
+  float live = u_mlive[s];
+  float sa = u_masp[s];
   vec2 q = uv;
   if (sa > asp) q.x = (q.x - .5)*asp/sa + .5; else q.y = (q.y - .5)*sa/asp + .5;
   return media(s, q)*live;

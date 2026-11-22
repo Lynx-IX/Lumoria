@@ -82,7 +82,7 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   cutting things off: the readout moves to the right-hand corner with the keys under it; narrower still, the keys
   become small icon keys (hover one for its name) stacked in rows in the corner, and the source's name in the readout
   is shortened.
-- **Settings** (top bar) drops down a short menu of its sections (Person detection, Tempo, Transitions, Output, MIDI,
+- **Settings** (top bar) drops down a short menu of its sections (AI detection, Tempo, Transitions, Output, MIDI,
   Interface, About), all folded. Click one and it opens in a panel to the right of the menu; clicking another
   switches to it (one is open at a time), and clicking the open one again folds it. Esc or a click outside closes
   Settings.
@@ -140,7 +140,7 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   To give one video its own effects without touching anything else, set a group's *Start from* to that
   source (Source 2-4): its effects then work on that video alone, and the group places the result in the
   picture with Size / Fit / Position (Pick) / Rotate / Rounded / Border, like a Media Layer.
-- **Person mask and Person detection:** the AI finds the person in a source (the *person mask*). It changes nothing
+- **AI masks and AI detection:** the AI finds the person in a source (the *person mask*). It changes nothing
   by itself; it's what the *Background* effect (replace or remove the background), every effect's *Apply to*,
   Tracers, Neon Edges' person outline, a source group's *Cut out person* and a Media Layer's *Person only* use.
   - Each source in the Input card has an **AI mask button** beside it, a small menu:
@@ -150,10 +150,11 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
     - *Off*: never looks (e.g. for a screen or game with nobody in it); anything that asks then treats the whole
       picture as the person.
 
-    The mask runs only while something needs it, and the button lights while it does. Each of Sources 2-4 has its
-    own mask, for its source group or Media Layer. If a computer can't make the masks fast enough, a note under the
-    source says so (only the cut-out edge lags; the picture stays smooth), with *Use Person* for a Subject mask.
-  - *Settings → Person detection* sets how the masks are made, for every source: quality (Fast / Balanced / High /
+    The mask runs only while something needs it, and the button lights while it does (amber if this computer can't
+    make the masks fast enough - only the cut-out edge lags then; the picture stays smooth). Each of Sources 2-4 has
+    its own mask, for its source group or Media Layer. *Settings → AI detection* lists the masks that are running and
+    how long each takes, with *Use Person* beside a Subject mask that's too slow.
+  - *Settings → AI detection* sets how the masks are made, for every source: quality (Fast / Balanced / High /
     Max), Edge refine (a guided filter that snaps the AI's edge onto the real edges in the picture), Stability (less
     edge flicker) and the captured background. *Show mask on preview* helps tuning.
 - **Auto-save:** the current setup is saved every few seconds and on exit (`presets/_session.json`) and comes

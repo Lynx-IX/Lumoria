@@ -1632,7 +1632,7 @@ def top_bar(app):
     imgui.set_cursor_pos_y(sc(12))
     if neon_button(f"{fa.ICON_FA_GEAR}  Settings##settingsbtn", DIM, V(0, 0), S.settings_open,
                    None if S.settings_open else
-                   "Person detection, tempo, transitions, output, MIDI, interface (theme, lights, layout)", flat=True):
+                   "AI detection, tempo, transitions, output, MIDI, interface (theme, lights, layout)", flat=True):
         S.settings_open = S.settings_focus = not S.settings_open
     S.settings_btn = (imgui.get_item_rect_min(), imgui.get_item_rect_max())
     left_end = imgui.get_item_rect_max().x - imgui.get_window_pos().x
@@ -1860,7 +1860,7 @@ def sidebar(app):
 
 def settings_list(app):
     """The Settings tab's cards (the Settings panel in the Custom layout)."""
-    return [("Person detection", fa.ICON_FA_USER, lambda: mask_section(app)),
+    return [("AI detection", fa.ICON_FA_USER, lambda: mask_section(app)),
             ("Tempo", fa.ICON_FA_DRUM, lambda: tempo_section(app)),
             ("Transitions", fa.ICON_FA_WAND_MAGIC_SPARKLES, lambda: transitions_section(app)),
             ("Output", fa.ICON_FA_TV, lambda: output_section(app)),
@@ -2175,8 +2175,6 @@ def source_picker(app, target, desc, src):
         if icon_button(fa.ICON_FA_CROP_SIMPLE, f"crop{target}", MAGENTA if editing else (CYAN if cropped else DIM),
                        "Crop: drag a box on the preview to keep just part of this source"):
             app.finish_crop(False) if editing else app.start_crop(target)
-    if maskable:
-        slow_mask_note(app, target, desc)
     if kind in ("screen", "window"):   # capture rate, and for windows how it's grabbed
         imgui.dummy(V(sc(LABEL_W) - 8, 0))
         imgui.same_line()
@@ -2249,14 +2247,18 @@ def person_mask_button(app, target, desc):
     _, icon, title, _ = next(k for k in MASK_KINDS if k[0] == value)
     running = value != "off" and person_mask_running(app, target)
     name = "the main source" if target == "main" else f"Source {target + 2}"
+    seg = source_segmenter(app, target)
+    slow = running and seg is not None and seg.slow()
     state = "Off" if value == "off" else ("running now" if running else "idle, nothing needs it yet")
+    if slow:
+        state += " (slow on this computer: see Settings > AI detection)"
     tip = (f"AI mask for {name}: {title} - {state}.\nIt runs only when an effect needs it (Background, Apply to, "
            "outlines,\nCut out, Media Layer person only). Click to choose Person, Subject or Off")
     if icon_button(icon, f"pmask{target}", AMBER if value == "off" else (CYAN if running else alpha(DIM, .7)), tip):
         imgui.open_popup(f"maskmenu{target}")
-    if running:
+    if running:   # its light: cyan while it runs, amber while it runs slow (steady, it doesn't blink)
         mn, mx = imgui.get_item_rect_min(), imgui.get_item_rect_max()
-        led(imgui.get_window_draw_list(), V(mx.x - 5, mn.y + 5), CYAN, True, 2.2)
+        led(imgui.get_window_draw_list(), V(mx.x - 5, mn.y + 5), AMBER if slow else CYAN, True, 2.2)
     if imgui.begin_popup(f"maskmenu{target}"):
         imgui.text_colored(DIM, f"AI mask for {name}")
         for val, ic, ttl, what in MASK_KINDS:
@@ -2270,25 +2272,38 @@ def person_mask_button(app, target, desc):
         imgui.end_popup()
 
 
-def slow_mask_note(app, target, desc):
-    """Under a source: its AI mask can't keep up on this computer. Only the cut-out edge lags (the picture and the
-    effects stay smooth), so it's a note with a way out, never a switch made behind the user's back."""
-    seg = source_segmenter(app, target)
-    if not (seg and person_mask_running(app, target) and seg.slow()):
-        return
-    imgui.dummy(V(sc(LABEL_W) - 8, 0))
-    imgui.same_line()
-    what = "Subject" if seg.kind == "subject" else "Person"
-    imgui.text_colored(AMBER, f"{fa.ICON_FA_TRIANGLE_EXCLAMATION}  Mask slow here (~{1000 / max(seg.ms_avg, 1):.0f} fps)")
-    if imgui.is_item_hovered():
-        imgui.set_tooltip(f"This computer takes about {seg.ms_avg:.0f} ms per {what.lower()} mask, so the cut-out edge "
-                          "lags a little behind\nthe picture (the picture and the effects stay smooth)." +
-                          ("\nPerson is faster, if it's a person you're after." if seg.kind == "subject" else
-                           "\nA lower AI mask quality (Settings -> Person detection) makes it faster."))
-    if seg.kind == "subject":
-        imgui.same_line(0, sc(6))
-        if imgui.small_button(f"Use Person##slow{target}"):
-            desc.pop("mask", None)
+def mask_status(app):
+    """Settings > AI detection: each source's mask that's running, how long a mask takes, and - only when one can't
+    keep up on this computer - a note with a way out (never a switch made behind the user's back). Only the cut-out
+    edge lags when it's slow; the picture and the effects stay smooth."""
+    rows = [("main", "Main", app.source_desc)] + [(s, f"Source {s + 2}", app.extra_desc[s]) for s in range(3)]
+    shown = False
+    for target, name, desc in rows:
+        seg = source_segmenter(app, target)
+        if not (seg and seg.loaded and person_mask_running(app, target)):
+            continue
+        if not shown:
+            imgui.spacing()
+            label("Running")
+            shown = True
+        else:
+            imgui.dummy(V(sc(LABEL_W) - 8, 0))
+            imgui.same_line()
+        what = "Subject" if seg.kind == "subject" else "Person"
+        slow = seg.slow()
+        speed = f"{seg.ms_avg:.0f} ms per mask" if seg.ms_avg else "starting..."
+        imgui.text_colored(AMBER if slow else DIM,
+                           f"{name}: {what}, {speed}" + (f"  {fa.ICON_FA_TRIANGLE_EXCLAMATION} slow" if slow else ""))
+        if slow and imgui.is_item_hovered():
+            imgui.set_tooltip(f"This computer takes about {seg.ms_avg:.0f} ms per {what.lower()} mask (~"
+                              f"{1000 / max(seg.ms_avg, 1):.0f} a second), so the cut-out edge lags a little behind\n"
+                              "the picture. The picture and the effects stay smooth." +
+                              ("\nPerson is faster, if it's a person you're after." if seg.kind == "subject" else
+                               "\nA lower Quality above makes it faster."))
+        if slow and seg.kind == "subject":
+            imgui.same_line(0, sc(6))
+            if imgui.small_button(f"Use Person##slow{target}"):
+                desc.pop("mask", None)
 
 
 def input_section(app):
@@ -3795,7 +3810,7 @@ def custom_colours(f, j):
 
 
 def mask_section(app):
-    """Person detection: how the AI person mask is made (for every source that uses one): quality, edge, stability,
+    """AI detection: how the AI masks are made (for every source that uses one): quality, edge, stability,
     the captured background. Each source's own Person / Subject / Off is its AI mask button in the Input card."""
     p = app.pipe
     label("Quality")
@@ -3817,13 +3832,12 @@ def mask_section(app):
     plate_controls(app)
     seg = app.segmenter
     if p.mask_off:
-        imgui.text_colored(AMBER, "Off for the main source (its person button in the Input card).")
+        imgui.text_colored(AMBER, "Off for the main source (its mask button in the Input card).")
     elif not p.mask_active:
-        imgui.text_colored(DIM, "Off until an effect needs it (Background, Tracers,\nperson outline, Apply to).")
+        imgui.text_colored(DIM, "Main: off until an effect needs it (Background, Tracers,\nperson outline, Apply to).")
     elif seg and seg.error:
         imgui.text_colored(RED, seg.error)
-    elif seg and seg.loaded:
-        imgui.text_colored(DIM, f"Running: {seg.ms:.0f} ms per mask, alongside the video")
+    mask_status(app)
 
 
 def plate_controls(app):

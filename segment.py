@@ -18,7 +18,10 @@ SUBJECT_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 SUBJECT_STD = np.array([0.229, 0.224, 0.225], np.float32)
 SUBJECT_KEEP = 0.45                 # how much of the last mask each new subject mask keeps (it has no video memory
 #                                     of its own, so this steadies its edges from frame to frame)
-SLOW_MS = 40                        # a mask that takes longer than this can't keep up with live video
+SLOW_MS = 45                        # a mask that takes longer than this (on average) can't keep up with live video
+WARM_UP = 8                         # masks at the start (and after a size change) left out of the timing
+FAST_AGAIN_MS = 30                  # ...and only counts as keeping up again below this, so the state doesn't
+#                                     flicker while the time hovers around the line
 # AI Mask quality: (label, input long side in px, internal downsample ratio)
 QUALITY = [("Fast", 512, 0.5), ("Balanced", 640, 0.5), ("High", 960, 0.5), ("Max", 1280, 0.375)]
 # Every segmenter (the main source's and one per Source 2-4) shares the graphics card through DirectML, and two
@@ -35,6 +38,7 @@ class Segmenter:
         self.loaded = False
         self.ms = 0.0                       # last inference time
         self.ms_avg = 0.0                   # its running average (for the "too slow on this card" note)
+        self._slow = False
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._frame = None                  # waiting to be processed
@@ -93,8 +97,15 @@ class Segmenter:
             return ort.InferenceSession(self.model_path, sess_options=opts, providers=providers)
 
     def slow(self):
-        """It can't keep up with live video on this computer (only the mask lags; the picture doesn't)."""
-        return self.loaded and self.ms_avg > SLOW_MS
+        """It can't keep up with live video on this computer (only the mask lags; the picture doesn't). Steady: it
+        turns on above SLOW_MS and off again only below FAST_AGAIN_MS."""
+        if not self.loaded:
+            return False
+        if self.ms_avg > SLOW_MS:
+            self._slow = True
+        elif self.ms_avg < FAST_AGAIN_MS:
+            self._slow = False
+        return self._slow
 
     def _subject(self, session, frame, last):
         h, w = frame.shape[:2]
@@ -116,6 +127,7 @@ class Segmenter:
         empty = [np.zeros((1, 1, 1, 1), np.float32)] * 4
         rec, size, in_a_row, gpu = empty, None, 0, True
         last = None                         # the subject mask before (for smoothing)
+        warm = 0                            # masks since the model last got a new picture size
         self.loaded = True
         while not self._stop:
             self._wake.wait()
@@ -128,6 +140,8 @@ class Segmenter:
                 continue
             ratio = self.ratio
             if self._reset or (frame.shape, ratio) != size:   # recurrent state is tied to the frame size
+                if (frame.shape, ratio) != size:
+                    warm = 0                # a new size: the graphics card prepares the model again (slow)
                 rec, size, self._reset, last = empty, (frame.shape, ratio), False, None
             t0 = time.perf_counter()
             try:
@@ -157,6 +171,8 @@ class Segmenter:
                 else:
                     self._notice = f"Background removal had a hiccup and carried on ({type(e).__name__})"
             self.ms = (time.perf_counter() - t0) * 1000
-            self.ms_avg = self.ms if self.ms_avg == 0 else self.ms_avg * 0.9 + self.ms * 0.1
+            warm += 1
+            if warm > WARM_UP:              # the first few masks are slow while the card gets ready: not counted
+                self.ms_avg = self.ms if self.ms_avg == 0 else self.ms_avg * 0.9 + self.ms * 0.1
             with self._lock:
                 self._mask, self._frame = mask, None

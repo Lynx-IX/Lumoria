@@ -73,8 +73,14 @@ class SubjectModel(unittest.TestCase):
         self.assertGreater(old_spot, 40)   # a trace of where it was
         self.assertGreater(new_spot, old_spot)
 
-    def test_timing_is_kept(self):
-        self.mask_of(picture())
+    def test_timing_leaves_out_the_warm_up(self):
+        self.seg.ms_avg = 0
+        self.seg.reset()
+        self.mask_of(picture(1))   # a new size starts the warm-up over
+        self.mask_of(np.zeros((90, 160, 3), np.uint8))
+        self.assertEqual(self.seg.ms_avg, 0)
+        for _ in range(segment.WARM_UP + 2):
+            self.mask_of(np.zeros((90, 160, 3), np.uint8))
         self.assertGreater(self.seg.ms_avg, 0)
 
 
@@ -88,6 +94,16 @@ class Slow(unittest.TestCase):
         self.assertTrue(s.slow())
         s.loaded = False
         self.assertFalse(s.slow())
+
+    def test_it_does_not_flicker_around_the_line(self):
+        """Once slow, it stays slow until the time is well under the line (and the other way round)."""
+        s = segment.Segmenter("x.onnx", "subject")
+        s.loaded = True
+        seen = []
+        for ms in (20, 50, 42, 38, 47, 35, 31, 29, 33, 44, 28):
+            s.ms_avg = ms
+            seen.append(s.slow())
+        self.assertEqual(seen, [False, True, True, True, True, True, True, False, False, False, False])
 
 
 class SourceSetting(unittest.TestCase):

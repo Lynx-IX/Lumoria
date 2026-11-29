@@ -21,6 +21,7 @@ def fake_app(folder):
     a.thumb_path = lambda name: os.path.join(folder, name + ".png")
     a.meta = lambda name: L.App.meta(a, name)
     a.save_playlist = lambda: None
+    a.add_packages = lambda looks: L.App.add_packages(a, looks)
     return a
 
 

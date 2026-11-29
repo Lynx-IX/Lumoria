@@ -76,7 +76,7 @@ A welcome window helps pick a camera and gives a five-line tour; a new install s
 They live in `samples/`; the welcome (Settings > About > Show the welcome again) can add any that are missing.
 
 ## The layout
-- **Top bar:** *File* (new, save, import, export, recordings folder, shortcuts) and *Settings* at the left; the
+- **Top bar:** *File* (projects, save look, Looks library, import, export, folders, shortcuts) and *Settings* at the left; the
   readout in the centre (source, resolution, fps, CPU and GPU load); keys for MIDI learn, Rec, Flip (preview only),
   Output window, Spout, fullscreen and Virtual cam at the right. In a narrower window the bar gets taller instead of
   cutting things off: the readout moves to the right-hand corner with the keys under it; narrower still, the keys
@@ -105,8 +105,21 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   little to the right to land at the end of the group, or to the left to land after it; dropping just under an empty
   group's row puts it inside. On cards, drop on a group card's middle to put the effect in it (the group lights up).
   The list scrolls when you drag near its top or bottom.
-- **Playlist (bottom):** saved looks as tiles. A look is a snapshot of the whole effect chain: build one in the
-  sidebar, then press **Save look** (or the **+ Save current look** tile). Click a tile to fire it (with the current
+- **Projects and the Looks library:** a *project* is one gig or show - its playlist (in order, with each look's
+  transition and timing), its sources setup (Source 1-4), tempo and transitions - saved as one `.lumatrx-project` file
+  in `Documents\LumaTRX\Projects`. It holds its own copies of its looks, so the one file carries a whole set to
+  another PC. *File*: **New project** (Ctrl+N), **Open project...** (Ctrl+O), **Recent projects**, **Save project**
+  (Ctrl+S), **Save project as...** (Ctrl+Shift+S), *Show my LumaTRX folder*. The project's name shows in the title bar
+  and the playlist bar, with `*` while it has unsaved changes; New / Open ask "Save changes first?" when it has.
+  Closing LumaTRX keeps everything as it was (it reopens that way), saved or not.
+  The **Looks library** (*Library* on the playlist bar, Ctrl+B) is every look you've saved, one `.lumatrx-look` each
+  in `Documents\LumaTRX\Looks`: click one to add it to the open project's playlist. A project keeps its own copy,
+  so changing a look later never changes a gig you've prepared. MIDI mappings and interface settings stay with the
+  computer, not the project. The first start with projects turns the playlist you had into the project *My looks*
+  and copies its looks into the library. (Running from the source folder keeps both inside that folder instead.)
+- **Playlist (bottom):** the open project's looks as tiles. A look is a snapshot of the whole effect chain: build one
+  in the sidebar, then press **Save look** (Ctrl+L, or the **+ Save current look** tile) - it goes into this
+  playlist and the Looks library. Click a tile to fire it (with the current
   transition), drag to reorder; the ▾ key in a tile's lower-right corner (or right-clicking the tile) opens its menu:
   cue, transition & stay, timeline, overwrite, export, update thumbnail, delete. Play runs through the playlist (or
   random looks) every N seconds, beats or bars (the *every* button beside Playlist / Random). Switching looks (by clicking or auto-play) is a real crossfade: the old look keeps
@@ -114,10 +127,11 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   *Transition & stay* opens the look's editor on that tab, to give it its own transition (Dissolve / Grow / Cut /
   Wipe / Flash / Morph) and time, plus how long auto-play stays on it (whole loop passes, for a look with a
   timeline). Its other tab is the look's *Timeline*.
-  **Import / Export** (playlist bar) share or back up looks as files: *Export* saves the whole playlist to one
-  `.lumatrx-playlist`, right-click a tile > *Export this look* saves one `.lumatrx-look`. *Import* adds the looks
-  in such files to the end of your playlist (with their transitions and timing); a name you already use gets
-  a number, so nothing is overwritten. Looks don't include sources, so they work on anyone's setup.
+  **Import / Export** (*File*) share looks as files: *Export* saves the whole playlist to one `.lumatrx-playlist`,
+  right-click a tile > *Export this look* saves one `.lumatrx-look`. *Import looks into this project* adds the looks
+  in such files to the end of the playlist (with their transitions and timing); a name you already use gets a number,
+  so nothing is overwritten. Exported looks don't include sources, so they work on anyone's setup. *Open project*
+  also opens a playlist file, as a new untitled project.
 - **Sources:** *Input* has Source 1-4 (cameras, video files, images, screen capture).
   - **Start from** (the top of the effect list, saved with each look): *Source 1* - the look starts from Source 1,
     full frame (what every look did before) - or *Black*: the look starts empty and you place each source yourself
@@ -409,8 +423,9 @@ Strength blends either one with the original.
 `F1` shows them all in the app.
 - **Looks:** `←` / `→` (or `N`) previous / next · `Shift`+click a tile to cue it · `↑` / `↓` cue previous / next ·
   `Enter` Take · `Home` / `End` first / last · `Space` play / pause the playlist ·
-  `Delete` delete the highlighted look (asks first: `Enter` deletes, `Esc` keeps it) · `Ctrl+S` save the chain as
-  a new look · `Ctrl+I` / `Ctrl+E` import / export looks
+  `Delete` delete the highlighted look (asks first: `Enter` deletes, `Esc` keeps it) · `Ctrl+L` save the chain as
+  a new look · `Ctrl+B` Looks library · `Ctrl+I` / `Ctrl+E` import / export looks
+- **Projects:** `Ctrl+S` save · `Ctrl+Shift+S` save as · `Ctrl+O` open · `Ctrl+N` new
 - **Effects:** `1`–`0` toggle the first ten effects · `X` randomize · `C` clear · `Ctrl+Z` / `Ctrl+Y` undo / redo
 - **Tempo:** `T` tap · `B` this beat is beat 1 of the bar
 - **Output:** `R` record on / off · `O` show / hide the output window · `F11` output fullscreen (also double-click

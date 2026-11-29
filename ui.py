@@ -15,6 +15,8 @@ import imgui_bundle
 import moderngl
 from imgui_bundle import icons_fontawesome_6 as fa
 from imgui_bundle import imgui
+import projects as PJ
+from lookcheck import clean_thumb
 
 import effects as E
 import recorder
@@ -203,6 +205,10 @@ class _State:
     save_name = ""
     pending_move = None            # (item uid, destination list, index or None) from a card drag/menu
     open_save = False              # open the "save look" popup next frame
+    library_open = False           # the Looks library window
+    library_query = ""
+    library_thumbs = {}            # library look path -> (texture, file time)
+    title = None                   # the main window's title as last set
     open_lib, lib_target = False, None   # open the effect library; add into this group (None = top)
     show_mask = False              # small view of the refined AI mask over the preview
     layout = 0                     # 0 Classic (fixed sidebar / preview / playlist), 1 Custom (panels you place)
@@ -731,6 +737,9 @@ def draw(app):
     restore_prompt(app)
     welcome(app)
     delete_prompt(app)
+    project_prompt(app)
+    library_window(app)
+    window_title(app)
     keys_sheet()
     reorder_ghost()
 
@@ -1161,7 +1170,7 @@ def custom_layout(app, W, H, tb):
         else:
             fg.add_line(V(ox + lo - 8, oy + pos), V(ox + hi + 8, oy + pos), u32(alpha(CYAN, .8)), 2)
 
-    # opened here, beside the panels, so Ctrl+S always works
+    # opened here, beside the panels, so Ctrl+L always works
     if S.open_save:
         S.open_save = False
         S.save_name = f"Look {len(app.playlist) + 1}"
@@ -1420,7 +1429,15 @@ def shortcuts(app):
         elif pressed(imgui.Key.y):
             app.undo(redo=True)
         elif pressed(imgui.Key.s):
+            app.ask_save_project_as() if io.key_shift else app.save_project()
+        elif pressed(imgui.Key.l):
             S.open_save = True
+        elif pressed(imgui.Key.o):
+            app.project_action("open")
+        elif pressed(imgui.Key.n):
+            app.project_action("new")
+        elif pressed(imgui.Key.b):
+            S.library_open = not S.library_open
         elif pressed(imgui.Key.i):
             app.ask_import()
         elif pressed(imgui.Key.e):
@@ -1471,6 +1488,143 @@ def shortcuts(app):
         app.out_win.toggle_fullscreen()
 
 
+def app_module():
+    import app as A   # (imported here: app imports ui)
+    return A
+
+
+def window_title(app):
+    """The main window's title: the project's name, * while it has unsaved changes."""
+    title = f"{app.project_name()}{' *' if app.project_dirty else ''} - LumaTRX Visual FX Engine"
+    if title != S.title and S.windows:
+        glfw.set_window_title(S.windows[0], title)
+        S.title = title
+
+
+def project_prompt(app):
+    """'Save changes to X first?' before New / Open / a recent project replaces the open one."""
+    if app.project_question is None:
+        return
+    if not imgui.is_popup_open("Save project first"):
+        imgui.open_popup("Save project first")
+    vp = imgui.get_main_viewport()
+    imgui.set_next_window_pos(V(vp.pos.x + vp.size.x / 2, vp.pos.y + vp.size.y / 2), 0, V(0.5, 0.5))
+    if not imgui.begin_popup_modal("Save project first", None, imgui.WindowFlags_.always_auto_resize
+                                   | imgui.WindowFlags_.no_title_bar | imgui.WindowFlags_.no_move)[0]:
+        return
+    bold(f"Save changes to \"{app.project_name()}\" first?", 16)
+    imgui.text_colored(DIM, "Opening another project replaces this playlist. Looks you saved are\n"
+                            "also in the Looks library either way.")
+    imgui.spacing()
+    w = sc(140)
+    answer = None
+    if neon_button(f"{fa.ICON_FA_FLOPPY_DISK}  Save##pq", CYAN, V(w, 0)):
+        answer = "save"
+    imgui.same_line(0, 8)
+    if neon_button("Don't save##pq", AMBER, V(w, 0)):
+        answer = "dont"
+    imgui.same_line(0, 8)
+    if neon_button("Cancel  [Esc]##pq", DIM, V(w, 0)) or imgui.is_key_pressed(imgui.Key.escape, False):
+        answer = "cancel"
+    if answer:
+        imgui.close_current_popup()
+    imgui.end_popup()
+    if answer:
+        app.answer_project_question(answer)
+
+
+def library_thumb(app, path):
+    """A library look's thumbnail (kept inside its file) as a texture, or None."""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    tex, seen = S.library_thumbs.get(path, (None, None))
+    if mtime == seen:
+        return tex
+    if tex:
+        tex.release()
+    tex = None
+    try:
+        with open(path, encoding="utf8") as fh:
+            thumb = clean_thumb(json.load(fh).get("thumb"))
+        img = cv2.imdecode(np.frombuffer(thumb, np.uint8), cv2.IMREAD_COLOR) if thumb else None
+    except (OSError, ValueError, AttributeError):
+        img = None
+    if img is not None:
+        h, w = img.shape[:2]
+        tex = app.pipe.ctx.texture((w, h), 3, cv2.cvtColor(img, cv2.COLOR_BGR2RGB).tobytes(), alignment=1)
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    S.library_thumbs[path] = (tex, mtime)
+    return tex
+
+
+def library_window(app):
+    """The Looks library: every look you've saved (Documents\\LumaTRX\\Looks). Click one to add it to this
+    project's playlist - the project gets its own copy, so changing a look later never changes a prepared gig."""
+    if not S.library_open:
+        return
+    A = app_module()
+    vp = imgui.get_main_viewport()
+    imgui.set_next_window_size(V(min(sc(760), vp.size.x - 40), min(sc(560), vp.size.y - 80)), imgui.Cond_.first_use_ever)
+    imgui.set_next_window_pos(V(vp.pos.x + vp.size.x / 2, vp.pos.y + vp.size.y / 2), imgui.Cond_.first_use_ever,
+                              V(0.5, 0.5))
+    opened, S.library_open = imgui.begin(f"{fa.ICON_FA_SWATCHBOOK}  Looks library###library", True)
+    if not opened:
+        imgui.end()
+        return
+    imgui.text_colored(DIM, f"Every look you save lands here. Click one to add it to the playlist of "
+                            f"\"{app.project_name()}\".")
+    imgui.set_next_item_width(sc(260))
+    _, S.library_query = imgui.input_text_with_hint("##libq", f"{fa.ICON_FA_MAGNIFYING_GLASS}  Search looks",
+                                                    S.library_query)
+    imgui.same_line(0, 8)
+    if neon_button(f"{fa.ICON_FA_FOLDER_OPEN}  Show in folder##lib", DIM, V(0, 0)):
+        os.makedirs(A.LIBRARY_DIR, exist_ok=True)
+        os.startfile(A.LIBRARY_DIR)
+    imgui.separator()
+    q = S.library_query.strip().lower()
+    looks = [(n, path) for n, path in PJ.library_looks(A.LIBRARY_DIR) if not q or q in n.lower()]
+    if not looks:
+        imgui.spacing()
+        imgui.text_colored(DIM, "No looks yet: Save look (Ctrl+L) puts the effects on screen here."
+                           if not q else "No look matches.")
+    tw = sc(170)
+    th = tw * 9 / 16
+    per_row = max(1, int((imgui.get_content_region_avail().x + 8) // (tw + 8)))
+    in_playlist = set(app.playlist)
+    for k, (name, path) in enumerate(looks):
+        if k % per_row:
+            imgui.same_line(0, 8)
+        imgui.begin_group()
+        tex = library_thumb(app, path)
+        pos = imgui.get_cursor_screen_pos()
+        clicked = imgui.invisible_button(f"##lt{path}", V(tw, th))
+        dl = imgui.get_window_draw_list()
+        if tex:
+            dl.add_image(imgui.ImTextureRef(tex.glo), pos, V(pos.x + tw, pos.y + th))
+        else:
+            dl.add_rect_filled(pos, V(pos.x + tw, pos.y + th), u32(PANEL))
+        hover = imgui.is_item_hovered()
+        dl.add_rect(pos, V(pos.x + tw, pos.y + th), u32(CYAN if hover else BORDER), rounding=4, thickness=2 if hover else 1)
+        if hover:
+            imgui.set_tooltip(f"Add \"{name}\" to this project's playlist" +
+                              ("\n(it's already there: this adds another copy)" if name in in_playlist else ""))
+        imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + tw)
+        imgui.text_colored(TEXT if name not in in_playlist else DIM,
+                           name + (f"  {fa.ICON_FA_CHECK}" if name in in_playlist else ""))
+        imgui.pop_text_wrap_pos()
+        imgui.end_group()
+        if clicked:
+            try:
+                added = app.import_looks(path)
+                app.check_project()
+                app.flash(f"Added '{added[0]}' to the playlist" if added else f"Couldn't add '{name}'", 3)
+            except (OSError, ValueError) as e:
+                app.flash(f"Couldn't add '{name}': {e}", 5)
+    imgui.end()
+
+
 def delete_prompt(app):
     """'Delete look X?': Enter or the Delete button confirms, Esc or Cancel keeps it."""
     name = S.confirm_delete
@@ -1485,7 +1639,8 @@ def delete_prompt(app):
         S.confirm_delete = None
         return
     bold(f"Delete \"{name}\"?", 16)
-    imgui.text_colored(DIM, "It's removed from the playlist and from disk (export it first to keep a copy).")
+    imgui.text_colored(DIM, "It's removed from this project's playlist (a copy stays in the Looks library\n"
+                            "if you saved it with Save look).")
     imgui.spacing()
     w = sc(150)
     yes = neon_button(f"{fa.ICON_FA_TRASH}  Delete  [Enter]##del", RED, V(w, 0))
@@ -1508,8 +1663,10 @@ KEYS = [("Looks", [("Click a tile", "fire that look"), ("<- / ->  or  N", "previ
                    ("Shift+click a tile", "cue it (line it up without firing)"),
                    ("Up / Down", "cue the previous / next look"), ("Enter", "Take: bring the cued look on"),
                    ("Home / End", "first / last look"), ("Space", "play / pause the playlist"),
-                   ("Delete", "delete the highlighted look (asks first)"), ("Ctrl+S", "save the chain as a new look"),
-                   ("Ctrl+I / Ctrl+E", "import / export looks")]),
+                   ("Delete", "delete the highlighted look (asks first)"), ("Ctrl+L", "save the chain as a new look"),
+                   ("Ctrl+B", "Looks library"), ("Ctrl+I / Ctrl+E", "import / export looks")]),
+        ("Projects", [("Ctrl+S", "save the project"), ("Ctrl+Shift+S", "save the project as..."),
+                      ("Ctrl+O", "open a project"), ("Ctrl+N", "new project")]),
         ("Effects", [("1 - 0", "turn the first ten effects on / off"), ("X", "randomize"), ("C", "clear the chain"),
                      ("Ctrl+Z / Ctrl+Y", "undo / redo")]),
         ("Tempo", [("T", "tap tempo"), ("B", "this beat is beat 1 of the bar")]),
@@ -1819,17 +1976,42 @@ def file_menu(app):
     imgui.push_style_var(imgui.StyleVar_.item_spacing, V(10, 9))
     if imgui.begin_popup("##file"):
         item = lambda icon, text, keys="", ok=True: imgui.menu_item_simple(f"{icon}   {text}", keys, False, ok)
-        if item(fa.ICON_FA_FILE, "New (clear the effects)", "C"):
-            app.clear()
-        if item(fa.ICON_FA_FLOPPY_DISK, "Save look...", "Ctrl+S"):
-            S.open_save = True
+        dirty = " *" if app.project_dirty else ""
+        imgui.text_colored(DIM, f"Project: {app.project_name()}{dirty}")
+        if item(fa.ICON_FA_FILE_CIRCLE_PLUS, "New project", "Ctrl+N"):
+            app.project_action("new")
+        if item(fa.ICON_FA_FOLDER_OPEN, "Open project...", "Ctrl+O"):
+            app.project_action("open")
+        recent = [r for r in app.project["recent"] if r != app.project["path"]]
+        if imgui.begin_menu(f"{fa.ICON_FA_CLOCK_ROTATE_LEFT}   Recent projects", bool(recent)):
+            for r in recent:
+                if imgui.menu_item_simple(f"{PJ.name_of(r)}##{r}"):
+                    app.project_action("recent", r)
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip(r)
+            imgui.end_menu()
+        if item(fa.ICON_FA_FLOPPY_DISK, "Save project", "Ctrl+S"):
+            app.save_project()
+        if item(fa.ICON_FA_FLOPPY_DISK, "Save project as...", "Ctrl+Shift+S"):
+            app.ask_save_project_as()
         imgui.separator()
-        if item(fa.ICON_FA_FILE_IMPORT, "Import looks / playlist...", "Ctrl+I"):
+        if item(fa.ICON_FA_IMAGES, "Save look...", "Ctrl+L"):
+            S.open_save = True
+        if item(fa.ICON_FA_SWATCHBOOK, "Looks library...", "Ctrl+B"):
+            S.library_open = True
+        if item(fa.ICON_FA_ERASER, "Clear the effects", "C"):
+            app.clear()
+        imgui.separator()
+        if item(fa.ICON_FA_FILE_IMPORT, "Import looks into this project...", "Ctrl+I"):
             app.ask_import()
         if item(fa.ICON_FA_FILE_EXPORT, "Export playlist...", "Ctrl+E", bool(app.playlist)):
             app.ask_export()
         if item(fa.ICON_FA_FILE_EXPORT, "Export this look...", "", app.current_preset in app.playlist):
             app.ask_export([app.current_preset])
+        if item(fa.ICON_FA_FOLDER_TREE, "Show my LumaTRX folder"):
+            folder = os.path.dirname(app_module().PROJECTS_DIR)
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
         imgui.separator()
         if item(fa.ICON_FA_FOLDER_OPEN, "Open recordings folder"):
             os.makedirs(app.rec_folder, exist_ok=True)
@@ -4173,6 +4355,13 @@ def playlist_panel(app, panel_h):
     imgui.pop_font()
     imgui.same_line(0, 6)
     imgui.text_colored(alpha(DIM, .6), f"{len(app.playlist)}")
+    imgui.same_line(0, 10)
+    imgui.text_colored(AMBER if app.project_dirty else alpha(DIM, .8),
+                       f"{fa.ICON_FA_FOLDER}  {app.project_name()}{' *' if app.project_dirty else ''}")
+    if imgui.is_item_hovered():
+        imgui.set_tooltip(("Unsaved changes - Save project: Ctrl+S\n" if app.project_dirty else "Saved\n") +
+                          (app.project["path"] or "Not saved as a project yet") +
+                          "\nProjects: File, top left (New, Open, Save, Recent)")
 
     same = lambda w, gap: imgui.same_line(0, gap)
     transport_buttons(app, same, 26)
@@ -4186,7 +4375,7 @@ def playlist_panel(app, panel_h):
     def at_right(w, gap):
         if first[0]:
             first[0] = False
-            imgui.same_line(imgui.get_window_width() - 16 - sc(130))
+            imgui.same_line(imgui.get_window_width() - 16 - sc(LOOK_BUTTONS_W))
         else:
             imgui.same_line(0, gap)
         imgui.set_cursor_pos_y(sc(10))
@@ -4250,13 +4439,20 @@ def auto_controls(app, nxt):
         imgui.end_popup()
 
 
+LOOK_BUTTONS_W = 130 + 110 + 6   # Library + Save look, at the playlist's right end (unscaled)
+
+
 def look_file_buttons(app, nxt):
-    """Save look (importing and exporting looks: the File menu)."""
-    save_w = sc(130)
+    """The Looks library and Save look (projects, importing and exporting: the File menu)."""
+    lib_w, save_w = sc(110), sc(130)
+    nxt(lib_w, 6)
+    if neon_button(f"{fa.ICON_FA_SWATCHBOOK}   Library", VIOLET, V(lib_w, 0), active=S.library_open,
+                   tip="Looks library: every look you've saved, to add to this project's playlist [Ctrl+B]"):
+        S.library_open = not S.library_open
     nxt(save_w, 6)
     if neon_button(f"{fa.ICON_FA_FLOPPY_DISK}   Save look", MAGENTA, V(save_w, 0),
-                   tip="Save every effect in the chain, with its settings, as a look in the playlist [Ctrl+S]\n"
-                       "Import and export looks: File, top left"):
+                   tip="Save every effect in the chain, with its settings, as a look in this project's playlist\n"
+                       "(and in the Looks library) [Ctrl+L]. Save the whole project: Ctrl+S"):
         S.open_save = True
 
 

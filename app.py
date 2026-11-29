@@ -37,6 +37,7 @@ import effects as E
 import ui
 import audio as A
 from audio import AudioAnalyzer, list_inputs
+import projects as PJ
 from shared import (AUTO_OFF, AUTO_PLAYLIST, AUTO_RANDOM, DATA, FROZEN, HERE, LOOK_MORPH, MOD_AUDIO, MOD_OFF, MOD_WAVE,
                     RESOLUTIONS, TRANSITIONS, VERSION, save_json, save_text)
 from lookcheck import clean_look, clean_meta, clean_thumb
@@ -64,6 +65,8 @@ from sources import (CameraSource, VideoFileSource, describe, list_cameras, list
 
 PRESET_DIR = os.path.join(DATA, "presets")
 PLAYLIST_FILE = os.path.join(PRESET_DIR, "_playlist.json")
+# the looks library and project files: Documents\LumaTRX for the installed app, else inside the data folder
+LIBRARY_DIR, PROJECTS_DIR = PJ.folders(DATA, FROZEN and "--selftest" not in sys.argv)
 MIDI_FILE = os.path.join(DATA, "midi_map.json")   # MIDI mappings (global, not per look)
 MIDI_OUT_FILE = os.path.join(DATA, "midi_out.json")   # which MIDI outputs get button lights (see midi_feedback)
 RUNNING_FILE = os.path.join(DATA, ".running")   # exists while LumaTRX runs (see App.unclean)
@@ -1442,6 +1445,7 @@ class App:
         except OSError:
             pass
         self.restore_session()
+        self.start_projects()
         # undo: snapshots of the effect chain (see track_undo)
         self.undo_stack, self.redo_stack = [], []
         self.undo_committed = self.undo_pending = self.chain_state()
@@ -1522,6 +1526,224 @@ class App:
     LOOK_EXT, PLAYLIST_EXT = ".lumatrx-look", ".lumatrx-playlist"
     OLD_LOOK_EXT, OLD_PLAYLIST_EXT = ".lumoria-look", ".lumoria-playlist"   # from before the rename: still open
 
+    # --- projects (projects.py): the open project's looks are the playlist's, worked on in PRESET_DIR as always
+    def project_state_file(self):
+        return os.path.join(PRESET_DIR, "_project.json")
+
+    def load_project_state(self):
+        """The open project (its file, or None while untitled), what it was when last saved, recent projects.
+        False on the first start with projects (nothing saved yet)."""
+        self.project = dict(path=None, saved=None, recent=[])
+        self.project_dirty, self.project_question, self.after_save = False, None, None
+        try:
+            with open(self.project_state_file(), encoding="utf8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        path = data.get("path")
+        self.project.update(path=path if isinstance(path, str) else None,
+                            saved=data.get("saved") if isinstance(data.get("saved"), str) else None,
+                            recent=[r for r in data.get("recent", []) if isinstance(r, str)][:PJ.RECENT_MAX])
+        return True
+
+    def save_project_state(self):
+        save_json(self.project_state_file(), self.project)
+
+    def project_name(self):
+        return PJ.name_of(self.project["path"])
+
+    def project_settings(self):
+        """What a project keeps besides its looks: the sources setup, transitions and tempo (MIDI mappings and the
+        interface stay with the computer)."""
+        p = self.pipe
+        return dict(source=self.source_desc, extra_sources=self.extra_desc,
+                    transition=p.transition, trans_time=p.trans_time, trans_unit=p.trans_unit, wave_rate=p.wave_rate,
+                    tempo=dict(bpm=round(self.tempo.bpm, 2), mult=self.tempo.mult, bar=self.tempo.beats_per_bar,
+                               quantize=self.quantize),
+                    auto=dict(every=self.auto_every, unit=self.auto_unit))
+
+    def project_fingerprint(self):
+        files = []
+        for n in self.playlist:
+            for path in (os.path.join(PRESET_DIR, n + ".json"), self.thumb_path(n)):
+                try:
+                    st = os.stat(path)
+                    files.append((n, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    files.append((n, None))
+        return PJ.fingerprint(dict(order=self.playlist, meta=self.look_meta, files=files,
+                                   settings=self.project_settings()))
+
+    def check_project(self):
+        """Has the project changed since it was saved (the dot in the title)? An untitled one with looks has."""
+        if self.project["path"] is None:   # untitled: unsaved once it has looks (an empty new one has nothing to lose)
+            self.project_dirty = bool(self.playlist)
+        else:
+            self.project_dirty = self.project_fingerprint() != self.project["saved"]
+
+    def start_projects(self):
+        """At start-up. The first start with projects turns the playlist you have into the project "My looks"
+        (opened) and copies its looks into the library, so nothing has to be redone."""
+        if not self.load_project_state():
+            os.makedirs(PROJECTS_DIR, exist_ok=True)
+            if self.playlist:
+                for name in self.playlist:
+                    self.add_to_library(name)
+                self.save_project(PJ.free_path(PROJECTS_DIR, "My looks", PJ.PROJECT_EXT), quiet=True)
+            else:
+                self.save_project_state()
+        self.check_project()
+
+    def add_to_library(self, name):
+        """Copy a look into the library (a newer save of the same name replaces it there)."""
+        try:
+            pkg = self.look_package(name)
+        except (OSError, ValueError):
+            return None
+        path = os.path.join(LIBRARY_DIR, PJ.safe_name(name) + PJ.LOOK_EXT)
+        try:
+            os.makedirs(LIBRARY_DIR, exist_ok=True)
+            save_json(path, dict(lumatrx="look", version=1, **pkg))
+        except OSError:
+            return None
+        return path
+
+    def save_project(self, path=None, quiet=False):
+        """Write the project file: its looks (copies), their transitions and timing, and the settings. Untitled:
+        asks where first. True once saved."""
+        path = path or self.project["path"]
+        if path is None:
+            self.ask_save_project_as()
+            return False
+        looks = [self.look_package(n) for n in self.playlist if os.path.exists(os.path.join(PRESET_DIR, n + ".json"))]
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            save_json(path, PJ.project_data(PJ.name_of(path), looks, self.project_settings()))
+        except OSError as e:
+            self.flash(f"Couldn't save the project: {e}", 6)
+            return False
+        self.project.update(path=path, saved=self.project_fingerprint(),
+                            recent=PJ.remember(self.project["recent"], path))
+        self.save_project_state()
+        self.check_project()
+        if not quiet:
+            self.flash(f"Saved project '{PJ.name_of(path)}'", 3)
+        return True
+
+    def clear_working_set(self):
+        """Empty the playlist and its look files (the open project's working copy) for another project."""
+        for f in os.listdir(PRESET_DIR):
+            if not f.startswith("_") and f.lower().endswith((".json", ".png")):
+                try:
+                    os.remove(os.path.join(PRESET_DIR, f))
+                except OSError:
+                    pass
+        self.playlist, self.look_meta = [], {}
+        self.current_preset, self.cued = None, None
+        self.save_playlist()
+
+    def open_project(self, path):
+        """Open a project file in place of the open one (a playlist file opens as an untitled project). The effects
+        on screen keep playing until you pick a look."""
+        try:
+            looks, settings = PJ.read_project(path)
+        except (OSError, ValueError) as e:
+            self.flash(f"Couldn't open {os.path.basename(path)}: {e}", 6)
+            return False
+        self.clear_working_set()
+        added = self.add_packages(looks)
+        self.apply_project_settings(settings)
+        is_project = path.lower().endswith(PJ.PROJECT_EXT)
+        self.project["path"] = path if is_project else None
+        if is_project:
+            self.project["recent"] = PJ.remember(self.project["recent"], path)
+        self.project["saved"] = self.project_fingerprint() if is_project else None
+        self.save_project_state()
+        self.check_project()
+        self.flash(f"Opened '{PJ.name_of(path)}': {len(added)} look{'s' if len(added) != 1 else ''}", 4)
+        return True
+
+    def new_project(self):
+        self.clear_working_set()
+        self.project.update(path=None, saved=None)
+        self.save_project_state()
+        self.check_project()
+        self.flash("New project: save looks into its playlist, or add them from the Looks library", 5)
+
+    def apply_project_settings(self, s):
+        """A project's sources, transitions and tempo (anything missing or odd is left as it is)."""
+        def num(v, lo, hi, default):
+            return min(hi, max(lo, float(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+        p = self.pipe
+        p.transition = int(num(s.get("transition"), 0, len(TRANSITIONS) - 1, p.transition))
+        p.trans_time = num(s.get("trans_time"), 0.0, 600.0, p.trans_time)
+        p.trans_unit = int(num(s.get("trans_unit"), 0, 2, p.trans_unit))
+        p.wave_rate = num(s.get("wave_rate"), 0.01, 20.0, p.wave_rate)
+        tm = s.get("tempo") if isinstance(s.get("tempo"), dict) else {}
+        self.tempo.bpm = num(tm.get("bpm"), 20.0, 400.0, self.tempo.bpm)
+        self.tempo.beats_per_bar = int(num(tm.get("bar"), 1, 16, self.tempo.beats_per_bar))
+        self.tempo.mult = tm.get("mult") if tm.get("mult") in (0.5, 1.0, 2.0) else self.tempo.mult
+        if "quantize" in tm and isinstance(tm["quantize"], type(self.quantize)):
+            self.quantize = tm["quantize"]
+        au = s.get("auto") if isinstance(s.get("auto"), dict) else {}
+        self.auto_every = num(au.get("every"), 0.1, 10_000.0, self.auto_every)
+        self.auto_unit = int(num(au.get("unit"), 0, 2, self.auto_unit))
+        main = s.get("source")
+        if isinstance(main, dict) and isinstance(main.get("kind"), str):
+            self.choose_source("main", main if main["kind"] != "test" else {"kind": "test"})
+        for slot, desc in enumerate((s.get("extra_sources") or [])[:3] if isinstance(s.get("extra_sources"), list) else []):
+            if isinstance(desc, dict) and isinstance(desc.get("kind", "none"), str):
+                self.choose_source(slot, desc if desc.get("kind", "none") != "none" else {"kind": "none"})
+
+    def project_action(self, action, arg=None):
+        """New / Open / a recent project - asking first if the open one has unsaved changes."""
+        if self.project_dirty and action != "save_as":
+            self.project_question = (action, arg)
+            return
+        self.do_project_action(action, arg)
+
+    def do_project_action(self, action, arg=None):
+        if action == "new":
+            self.new_project()
+        elif action == "open":
+            self.ask_open_project()
+        elif action == "recent" and arg:
+            if os.path.exists(arg):
+                self.open_project(arg)
+            else:
+                self.project["recent"] = [r for r in self.project["recent"] if r != arg]
+                self.save_project_state()
+                self.flash(f"'{PJ.name_of(arg)}' isn't there any more (moved or deleted?)", 5)
+
+    def answer_project_question(self, answer):
+        """The "Save changes first?" question: save, dont, or cancel."""
+        question, self.project_question = self.project_question, None
+        if not question or answer == "cancel":
+            return
+        if answer == "save":
+            if self.project["path"] is None:   # untitled: name it first, then carry on
+                self.after_save = question
+                self.ask_save_project_as()
+                return
+            if not self.save_project():
+                return
+        self.do_project_action(*question)
+
+    def ask_open_project(self):
+        self.share_dialog = ("open_project", pfd.open_file(
+            "Open project", PROJECTS_DIR if os.path.isdir(PROJECTS_DIR) else os.path.expanduser("~"),
+            ["LumaTRX projects (and playlists)",
+             f"*{PJ.PROJECT_EXT} *{self.PLAYLIST_EXT} *{self.OLD_PLAYLIST_EXT}", "All files", "*"]), None)
+
+    def ask_save_project_as(self):
+        os.makedirs(PROJECTS_DIR, exist_ok=True)
+        default = os.path.join(PROJECTS_DIR, PJ.safe_name(
+            self.project_name() if self.project["path"] else "My project", "My project") + PJ.PROJECT_EXT)
+        self.share_dialog = ("save_project", pfd.save_file("Save project as", default,
+                                                           ["LumaTRX project", "*" + PJ.PROJECT_EXT]), None)
+
     def look_package(self, name):
         with open(os.path.join(PRESET_DIR, name + ".json")) as fh:
             pkg = dict(name=name, look=json.load(fh), meta=self.look_meta.get(name, {}))
@@ -1560,6 +1782,11 @@ class App:
             looks = [dict(name=os.path.splitext(os.path.basename(path))[0], look=data, meta={})]
         else:
             raise ValueError("not a LumaTRX look or playlist file")
+        return self.add_packages(looks)
+
+    def add_packages(self, looks):
+        """Add looks (name, look, meta, thumb packages) to the end of the playlist; names already taken get a
+        number, so nothing is overwritten. Returns the names added."""
         added = []
         for pkg in looks:
             if not isinstance(pkg, dict):
@@ -1638,6 +1865,14 @@ class App:
                 path = result if result.lower().endswith(ext) else result + ext
                 n = self.export_looks(path, names)
                 self.flash(f"Exported {n} look{'s' if n != 1 else ''} to {os.path.basename(path)}", 4)
+            elif action == "open_project" and result:
+                self.open_project(result[0])
+            elif action == "save_project":
+                if result:
+                    path = result if result.lower().endswith(PJ.PROJECT_EXT) else result + PJ.PROJECT_EXT
+                    if self.save_project(path) and self.after_save:
+                        self.do_project_action(*self.after_save)
+                self.after_save = None
             elif action == "import" and result:
                 added = [n for path in result for n in self.import_looks(path)]
                 self.flash(f"Imported {len(added)} look{'s' if len(added) != 1 else ''}" +
@@ -2367,7 +2602,9 @@ class App:
             self.save_playlist()
         self.current_preset = name
         self.save_thumb(name)
-        self.flash(f"Saved look '{name}'")
+        in_library = self.add_to_library(name)
+        self.check_project()
+        self.flash(f"Saved look '{name}'" + (" (also in the Looks library)" if in_library else ""))
 
     THUMB_W = 320   # thumbnail width in px (16:9 or the output's own shape)
 
@@ -3333,6 +3570,7 @@ class App:
         if t - self.session_t > 3.0:
             self.session_t = t
             self.save_session()
+            self.check_project()
             in_use = set(walk(self.pipe.order))
             if self.pipe.outgoing:
                 in_use |= set(walk(self.pipe.outgoing["order"]))

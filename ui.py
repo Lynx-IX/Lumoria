@@ -3099,7 +3099,7 @@ def library_popup(app):
         imgui.pop_style_color()
         for f in items:
             added = f.id in in_chain
-            text = f"{f.name}{'   ' + fa.ICON_FA_CHECK if added else ''}##lib"
+            text = f"{f.name}{'   ' + fa.ICON_FA_CHECK if added else ''}##lib{f.id}"   # its own ID, even if two names matched
             flags = imgui.SelectableFlags_.disabled if added else 0
             if imgui.selectable(text, False, flags)[0]:
                 app.add_effect(f, into=S.lib_target)

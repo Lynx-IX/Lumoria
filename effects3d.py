@@ -535,8 +535,8 @@ void main(){
          code="""
 void main(){ o = vec4(over3d(u_opt2, u_p3*1.8), 1.); }"""),
 
-    # Warp Tunnel: streaks of light rushing at you down a tunnel (or open space), faster with the bass.
-    dict(id="tunnel3d", name="Warp Tunnel", amt=.5, amt_label="Speed", speed=True,
+    # Warp Tunnel 3D: streaks of light rushing at you down a tunnel (or open space), faster with the bass.
+    dict(id="tunnel3d", name="Warp Tunnel 3D", amt=.5, amt_label="Speed", speed=True,
          params=[("Streak length", .5), ("Width", .5), ("Glow", .6)],
          options=[("Shape", ["Tunnel", "Starfield", "Spiral", "Rings"], 0),
                   ("Colour", PALETTES, 5),

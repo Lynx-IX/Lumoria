@@ -382,7 +382,7 @@ shimmering. What the music does is chosen in each effect's own settings, off by 
 - **Spectrum City:** the last few seconds of the music as a lit city of bars, a circle, or a valley you look down.
 - **Picture Object:** a cube, sphere, torus, any of the five platonic solids or a twisted pillar, wrapped in your
   picture, a window onto it, chrome or glass, over a mirror or neon floor.
-- **Liquid Metal, Pin Field 3D, Voxel You, Flip Wall, Warp Tunnel, Picture Orb.**
+- **Liquid Metal, Pin Field 3D, Voxel You, Flip Wall, Warp Tunnel 3D, Picture Orb.**
 
 ## Interactive effects
 The *Interactive* category reacts to you, through the AI mask (Source: Person) or anything moving in the

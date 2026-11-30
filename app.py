@@ -2190,6 +2190,38 @@ class App:
         except (OSError, ValueError, AttributeError):
             return []
 
+    MIDI_CHECK_SECS = 2.0   # how often the list of MIDI ports is looked at (controllers plugged / unplugged)
+
+    def watch_devices(self, t):
+        """Sound and MIDI devices that come and go: the audio input reconnects by itself (AudioAnalyzer.check), and
+        MIDI controllers are reopened when the ports change, so pads and knobs carry on after a re-plug."""
+        change = self.audio.check()
+        if change == "lost":
+            self.flash(f"Audio input {self.audio.lost} stopped - reconnecting (effects don't react to sound meanwhile)", 6)
+        elif change == "back":
+            self.flash(f"Audio input {self.audio.device_name} is back", 3)
+        if t - getattr(self, "midi_check_t", -1e9) < self.MIDI_CHECK_SECS:
+            return
+        self.midi_check_t = t
+        try:
+            names = midi.list_ports()
+        except Exception:
+            return
+        have = [n for n, _h, _e in self.midi.ports]
+        if names == have:
+            return
+        gone = [n for n in have if n not in names]
+        new = [n for n in names if n not in have]
+        try:
+            self.midi.open_all()
+        except Exception:
+            return
+        self.rescan_midi_out()
+        if new:
+            self.flash(f"MIDI connected: {', '.join(new)}", 3)
+        elif gone:
+            self.flash(f"MIDI disconnected: {', '.join(gone)} - it's picked up again when it's plugged back in", 5)
+
     def rescan_midi_out(self):
         """List the MIDI outputs again and reopen the ones ticked for button lights."""
         self.lights_off()
@@ -3373,6 +3405,8 @@ class App:
         dev = next((d for d, n in self.audio_devs if n == name), None) if name else None
         if dev is not None:
             self.audio.open(dev, name)
+        elif name:   # not plugged in (yet): it's picked up as soon as it is
+            self.audio.wait_for(name)
         note = self.out_win.restore(data.get("output"))   # the projector: same screen, full screen if it was
         if note:
             self.flash(note, 8)
@@ -3728,6 +3762,7 @@ class App:
                 self.auto_progress = 0.0
                 self.auto_step()
 
+        self.watch_devices(t)
         for msg in self.midi.poll():
             self.handle_midi(msg, t)
         self.crossfader_step()

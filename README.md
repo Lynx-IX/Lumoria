@@ -137,6 +137,11 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
     display change) its last picture holds - black if it never sent one, never the test pattern - and LumaTRX keeps
     trying to get it back by itself: cameras are found again by name, even on another USB port. The Input card says
     *reconnecting...* meanwhile, and a message says when it's back.
+- **Sound and MIDI that come and go:** an audio input that stops sending (an interface unplugged, a driver reset)
+  is looked for again every few seconds by its name and carries on by itself when it's back - also one that wasn't
+  plugged in when LumaTRX started. The Audio card says *reconnecting...* meanwhile; picking another input or Off
+  stops the wait. MIDI controllers unplugged and plugged back in are reopened (button lights too), so pads and knobs
+  keep working.
 - **Panic keys** (top bar, right): **Blackout** (`K`) fades everything that goes out - output window, Spout, virtual
   cam, recording - to black in under half a second, and back on the second press (the preview says BLACKOUT).
   **Safe** (`S`) brings on your *safe look* straight away and lifts a blackout: mark one look per project with its

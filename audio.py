@@ -39,9 +39,28 @@ SNARE_ON_KICK = 0.92   # see the snare below: how big a crack right on a kick ha
 REFRACTORY = {"kick": 0.11, "snare": 0.09, "hat": 0.05}   # a drum can't hit again sooner than this
 
 
+_PA_LOCK = threading.Lock()   # PortAudio's device list is refreshed (re-initialised) under this, never mid-query
+
+
+def refresh_devices():
+    """Make PortAudio look for devices again (it only scans when it starts, so a re-plugged interface is invisible
+    until then). Only while no stream of ours is open."""
+    with _PA_LOCK:
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
+
+
 def list_inputs():
     """WASAPI input devices (falls back to every input if WASAPI isn't there), then every output device as
     ("loop", id): what it plays, captured through loopback (Windows' default output first)."""
+    with _PA_LOCK:
+        return _list_inputs()
+
+
+def _list_inputs():
     devs = sd.query_devices()
     apis = sd.query_hostapis()
     wasapi = [i for i, a in enumerate(apis) if a["name"] == "Windows WASAPI"]
@@ -105,10 +124,17 @@ class AudioAnalyzer:
                 except (TypeError, ValueError):
                     pass
 
+    LOST_AFTER = 2.0    # seconds without a block of sound: the input is gone (unplugged, its driver reset...)
+    RETRY = 3.0         # seconds between looks for it
+
     def __init__(self):
         self.stream = None
         self.device_name = None
         self.error = None
+        self.last_block = None     # when the last block of sound came in (time.monotonic)
+        self.opened_at = 0.0
+        self.lost = None           # the name of an input that went away and is being looked for, else None
+        self._hunt = None          # the thread looking for it
         self._raw = {k: 0.0 for k in BANDS}
         self._lock = threading.Lock()
         keys = (*BANDS, "all")
@@ -147,7 +173,9 @@ class AudioAnalyzer:
         self.beat_est = None
         self.beat_mult = 1.0   # double / half time (the tempo clock's choice): the tracker places beats on that grid
 
-    def open(self, device, name):
+    def open(self, device, name, keep_lost=False):
+        if not keep_lost:
+            self.forget_lost()
         self.close()
         try:
             loop = isinstance(device, tuple) and device[0] == "loop"
@@ -169,8 +197,60 @@ class AudioAnalyzer:
                                              blocksize=512, dtype="float32", callback=callback)
                 self.stream.start()
             self.device_name, self.error, self.rate, self.channels = name, None, sr, ch
+            self.opened_at, self.last_block = time.monotonic(), None
         except Exception as e:
             self.stream, self.error = None, str(e)
+
+    # --- an input that goes away (an interface unplugged, a driver reset) comes back by itself
+    def check(self, now=None):
+        """Once a frame: has the open input stopped sending? Then it's `lost`: closed, and looked for by its name
+        every few seconds (on another thread) until it's back. Returns "lost" / "back" when that changes."""
+        now = time.monotonic() if now is None else now
+        if self.lost is not None:
+            if self.stream is not None and self.device_name == self.lost:
+                self.lost = None
+                return "back"
+            return None
+        if self.stream is None:
+            return None
+        since = self.last_block if self.last_block is not None else self.opened_at
+        if now - since <= self.LOST_AFTER:
+            return None
+        name = self.device_name
+        try:
+            self.close()
+        except Exception:
+            self.stream, self.device_name = None, None
+        self.lost = name
+        self._hunt = threading.Thread(target=self._look_for, args=(name,), daemon=True)
+        self._hunt.start()
+        return "lost"
+
+    def _look_for(self, name):
+        while self.lost == name:
+            time.sleep(self.RETRY)
+            if self.lost != name:   # another input was picked meanwhile
+                return
+            if not name.startswith("What you hear"):
+                refresh_devices()
+            try:
+                dev = next((d for d, n in list_inputs() if n == name), None)
+            except Exception:
+                dev = None
+            if dev is not None and self.lost == name:
+                self.open(dev, name, keep_lost=True)
+
+    def forget_lost(self):
+        """Stop looking for a lost input (another one was picked, or Off)."""
+        self.lost = None
+
+    def wait_for(self, name):
+        """The input LumaTRX used last time isn't there (yet): look for it until it turns up."""
+        if self.lost == name:
+            return
+        self.lost = name
+        self._hunt = threading.Thread(target=self._look_for, args=(name,), daemon=True)
+        self._hunt.start()
 
     def _make_callback(self, sr):
         """The audio thread's work for each block: FFT, levels, spectrum, waveform and drum hits."""
@@ -200,6 +280,7 @@ class AudioAnalyzer:
 
         def callback(indata, frames, _t, _status):
             nonlocal buf, bl, br
+            self.last_block = time.monotonic()
             tap = self.tap
             if tap:
                 tap(indata.copy())

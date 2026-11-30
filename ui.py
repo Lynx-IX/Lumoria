@@ -537,6 +537,7 @@ def meter(frac, col, width=-1.0, height=4.0):
 
 _slider_start = {}   # value each slider had when last clicked, so a double-click doesn't keep the first click's jump
 _typing = set()      # sliders currently showing their type-a-value box
+_row_rect = [None]   # the slider just drawn, with its number box: (min, max) - MIDI learn takes a click on either
 
 
 def typeable(widget, default_fmt=None):
@@ -552,7 +553,7 @@ def typeable(widget, default_fmt=None):
                 midi_spot(S.app, (target[0], "cx"), (0, 2))
                 midi_spot(S.app, (target[0], "cy"), (1, 2))
             else:
-                midi_spot(S.app, target)
+                midi_spot(S.app, target, rect=_row_rect[0])
             if target[0] != "app" and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled)                     and imgui.is_mouse_clicked(1):
                 S.app.learn_target = (target[0], f"auto_{target[1]}")   # right-click: its automation on/off
             return False, value
@@ -571,6 +572,7 @@ def typeable(widget, default_fmt=None):
             imgui.push_style_color(imgui.Col_.text, CLEAR)
         changed, new = widget(label_, value, *args, **kw)
         key = imgui.get_item_id()
+        _row_rect[0] = (imgui.get_item_rect_min(), imgui.get_item_rect_max())
         if own:
             imgui.pop_style_color()
             if not boxed:   # with a number box beside it, the box shows the value
@@ -596,6 +598,7 @@ def typeable(widget, default_fmt=None):
                 typed, v2 = imgui.input_int(f"##nb_{label_}", int(new), 0, 0, flags)
             else:
                 typed, v2 = imgui.input_float(f"##nb_{label_}", float(new), 0.0, 0.0, num_fmt, flags)
+            _row_rect[0] = (_row_rect[0][0], imgui.get_item_rect_max())   # the row now ends at the box
             if typed:
                 new, changed = type(value)(min(max(v2, min(lo, hi)), max(lo, hi))), True
         if changed or imgui.is_item_active() or key in _typing:
@@ -615,12 +618,13 @@ def slider_target(label_):
     return None
 
 
-def midi_spot(app, target, part=None):
+def midi_spot(app, target, part=None, rect=None):
     """MIDI learn on the control just drawn: outline it, tag it with its link, and pick it on click.
-    part = (i, n): the control holds n values side by side (Centre x / y) and this is the i-th of them."""
+    part = (i, n): the control holds n values side by side (Centre x / y) and this is the i-th of them.
+    rect = (min, max): the area that counts instead (a slider and its number box: clicking either picks it)."""
     if not app.midi_learn or target is None:
         return
-    mn, mx = imgui.get_item_rect_min(), imgui.get_item_rect_max()
+    mn, mx = rect if rect else (imgui.get_item_rect_min(), imgui.get_item_rect_max())
     if part:
         w = (mx.x - mn.x) / part[1]
         mn, mx = V(mn.x + w * part[0] + (2 if part[0] else 0), mn.y), V(mn.x + w * (part[0] + 1) - 2, mx.y)
@@ -637,7 +641,12 @@ def midi_spot(app, target, part=None):
         a = V(mx.x - tw - 8, mn.y - 7)
         dl.add_rect_filled(a, V(mx.x - 2, mn.y + 7), u32(BEZEL), 2)
         dl.add_text(S.bold, 11 * S.scale, V(a.x + 3, a.y + 1), u32(CYAN), tag)
-    if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled) and imgui.is_mouse_clicked(0) and             (not part or mn.x <= imgui.get_io().mouse_pos.x < mx.x + 2):
+    if rect:
+        hovered = (imgui.is_window_hovered(imgui.HoveredFlags_.allow_when_blocked_by_active_item)
+                   and imgui.is_mouse_hovering_rect(mn, mx))
+    else:
+        hovered = imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled)
+    if hovered and imgui.is_mouse_clicked(0) and (not part or mn.x <= imgui.get_io().mouse_pos.x < mx.x + 2):
         app.learn_target = tuple(target)
 
 
@@ -2536,8 +2545,9 @@ def input_section(app):
 
 def audio_section(app, meters=True):
     label("Input")
-    if imgui.begin_combo("##audio", app.audio.device_name or "Off"):
-        if imgui.selectable("Off", app.audio.stream is None)[0]:
+    if imgui.begin_combo("##audio", app.audio.device_name or app.audio.lost or "Off"):
+        if imgui.selectable("Off", app.audio.stream is None and not app.audio.lost)[0]:
+            app.audio.forget_lost()
             app.audio.close()
         shown_loop = False
         for idx, name in app.audio_devs:
@@ -2553,6 +2563,13 @@ def audio_section(app, meters=True):
                 if app.audio.error:
                     app.flash(f"Audio failed: {app.audio.error}")
         imgui.end_combo()
+    if app.audio.lost:   # gone (unplugged?): looked for every few seconds, back by itself
+        label("")
+        imgui.text_colored(AMBER, f"{fa.ICON_FA_PLUG_CIRCLE_EXCLAMATION}  reconnecting...")
+        if imgui.is_item_hovered():
+            imgui.set_tooltip(f"{app.audio.lost} stopped sending sound (unplugged, or its driver reset?).\n"
+                              "LumaTRX looks for it every few seconds and carries on as soon as it's back.\n"
+                              "Pick another input (or Off) to stop waiting for it.")
     label("React to")
     for row, keys in enumerate((("bass", "mid", "high", "all"), ("kick", "snare", "hat", "beat"),
                                 ("energy", "bright", "busy", "pan"))):

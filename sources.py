@@ -9,6 +9,7 @@ import ctypes
 import os
 import threading
 import time
+import zlib
 from ctypes import wintypes
 
 import cv2
@@ -75,13 +76,38 @@ class _ThreadedSource:
 
 
 class CameraSource(_ThreadedSource):
-    def __init__(self, name, backends, width=1920, height=1080, fps=60):
+    """A camera that never gives up: if it stops sending (unplugged, its app closed, a USB hiccup) or can't be
+    opened yet, it's `lost` - the last picture holds on screen - and it keeps looking for the camera by name
+    (Windows may give it a new number when it's plugged back in) until it's back. Nothing on the wall changes
+    except that the picture freezes, and it carries on by itself."""
+    LOST_AFTER = 1.5   # seconds without a frame before the camera counts as gone
+    RETRY = 2.0        # seconds between attempts to find it again
+
+    def __init__(self, name, backends, width=1920, height=1080, fps=60, finder=None):
         self.name, self.backends, self._want = name, backends, (width, height, fps)
+        self.lost = False          # waiting for the camera to come (back)
+        self.lost_since = None     # when it went (time.monotonic), while lost
+        self._finder = finder or (lambda: dict(list_cameras()).get(name) or [])
         super().__init__()
 
-    def _open(self):
+    def _find(self):
+        try:
+            return self._finder() or []
+        except Exception:   # enumeration can fail while devices are changing: try again next time
+            return []
+
+    def _set_lost(self, lost):
+        if lost and not self.lost:
+            self.lost_since = time.monotonic()
+        elif not lost:
+            self.lost_since = None
+        self.lost = lost
+        if lost:
+            self.fps = 0.0
+
+    def _open(self, backends=None):
         w, h, fps = self._want
-        for api, index in self.backends:
+        for api, index in (self.backends if backends is None else backends):
             cap = cv2.VideoCapture(index, api)
             if cap.isOpened():
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -94,21 +120,59 @@ class CameraSource(_ThreadedSource):
         return None
 
     def _run(self):
-        cap = self._open()
-        if cap is None:
-            self.error = f"Couldn't open {self.name}. Is its app connected, or is another app using it?"
-            return
+        backends = self.backends
+        while not self._stop.is_set():
+            cap = self._open(backends) if backends else None
+            if cap is None:   # not there (yet), or another app has it: wait, then look for it again
+                self._set_lost(True)
+                if self._stop.wait(self.RETRY):
+                    break
+                backends = self._find()
+                continue
+            self._set_lost(False)
+            self._read(cap)   # until it stops sending (or LumaTRX closes it)
+            cap.release()
+            if not self._stop.is_set():
+                self._set_lost(True)
+                backends = self._find() or backends
+
+    def _read(self, cap):
+        """Read until the camera stops sending. A camera that keeps sending the very same picture - a Wi-Fi /
+        phone webcam app showing its "no connection" image, or freezing its last frame - counts as lost too (a
+        real camera's sensor noise means no two frames are ever identical): the last real picture goes back up and
+        holds, and the device stays open, because those apps carry on on the same device when they reconnect."""
         n, t0 = 0, time.perf_counter()
+        last_ok = time.monotonic()
+        sig, same_since = None, None
+        before = None          # the last picture before the current unchanging run began (the last real one)
+        current = None
         while not self._stop.is_set():
             ok, frame = cap.read()
             if not ok:
+                if time.monotonic() - last_ok > self.LOST_AFTER:
+                    return
                 time.sleep(0.01)
                 continue
+            last_ok = time.monotonic()
+            new_sig = zlib.crc32(np.ascontiguousarray(frame[::16, ::16]).tobytes())
+            if new_sig == sig:
+                same_since = same_since or time.monotonic()
+                if time.monotonic() - same_since > self.LOST_AFTER:
+                    if not self.lost:
+                        self._set_lost(True)
+                        if before is not None:
+                            self._push(before)   # back to the last real picture, which holds meanwhile
+                    continue
+            else:
+                if sig is not None and current is not None:
+                    before = current
+                sig, same_since, current = new_sig, None, frame
+                if self.lost:
+                    self._set_lost(False)
             self._push(frame)
             n += 1
             if time.perf_counter() - t0 >= 1:
                 self.fps, n, t0 = n / (time.perf_counter() - t0), 0, time.perf_counter()
-        cap.release()
 
 
 class ImageSource(_ThreadedSource):
@@ -659,12 +723,8 @@ def open_source(desc, cameras=None):
 
 def _open_source(desc, cameras):
     kind = desc.get("kind")
-    if kind == "camera":
-        backends = dict(cameras if cameras is not None else list_cameras()).get(desc["name"])
-        if backends is None:
-            src = CameraSource(desc["name"], [])
-            src.error = f"{desc['name']} isn't connected"
-            return src
+    if kind == "camera":   # not connected: it waits for it (CameraSource keeps looking)
+        backends = dict(cameras if cameras is not None else list_cameras()).get(desc["name"]) or []
         return CameraSource(desc["name"], backends)
     if kind == "video":
         return VideoFileSource(desc["path"])

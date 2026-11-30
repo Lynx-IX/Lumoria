@@ -162,6 +162,8 @@ class Segmenter:
                 rec, mask, last = empty, None, None
                 if in_a_row >= 3:    # it keeps failing: build it again, on the CPU if the GPU is the trouble
                     try:
+                        with GPU_TURN:   # (the old model goes while no other mask is on the card)
+                            session = None
                         session, gpu = self._session(gpu=False), False
                         in_a_row = 0
                         self._notice = "Background removal had a problem and restarted (now on the CPU, a bit slower)"
@@ -176,3 +178,7 @@ class Segmenter:
                 self.ms_avg = self.ms if self.ms_avg == 0 else self.ms_avg * 0.9 + self.ms * 0.1
             with self._lock:
                 self._mask, self._frame = mask, None
+        # Stopped (LumaTRX closing, or a source switching Person <-> Subject): the model is torn down while no other
+        # mask is working on the graphics card - DirectML crashed when one model went away while another ran.
+        with GPU_TURN:
+            session = None

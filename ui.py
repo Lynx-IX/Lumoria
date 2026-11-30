@@ -559,8 +559,11 @@ def typeable(widget, default_fmt=None):
         return wrapped_inner(label_, value, *args, **kw)
 
     def wrapped_inner(label_, value, *args, **kw):
-        box_w = sc(70)
-        boxed = bool(S.num_boxes and default_fmt is not None and imgui.calc_item_width() >= sc(210))
+        # the number box stays as a panel narrows: it shrinks a little (70 -> 48 px) and the slider gives up the rest;
+        # only a really narrow slider (under ~130 px in all) drops it and shows the value inside instead
+        total = imgui.calc_item_width()
+        box_w = max(sc(48), min(sc(70), total * 0.3))
+        boxed = bool(S.num_boxes and default_fmt is not None and total >= sc(130))
         if boxed:   # leave room for a number box after the slider, inside the width it was given
             imgui.set_next_item_width(imgui.calc_item_width() - box_w - 4)
         own = default_fmt is not None and imgui.get_id(label_) not in _typing
@@ -1458,6 +1461,10 @@ def shortcuts(app):
             i = (n + 9) % 10
             if i < len(chain):
                 chain[i].on = not chain[i].on
+    if pressed(imgui.Key.k):
+        app.toggle_blackout()
+    if pressed(imgui.Key.s):
+        app.go_safe()
     if pressed(imgui.Key.x):
         app.randomize()
     if pressed(imgui.Key.c):
@@ -1665,6 +1672,8 @@ KEYS = [("Looks", [("Click a tile", "fire that look"), ("<- / ->  or  N", "previ
                    ("Home / End", "first / last look"), ("Space", "play / pause the playlist"),
                    ("Delete", "delete the highlighted look (asks first)"), ("Ctrl+L", "save the chain as a new look"),
                    ("Ctrl+B", "Looks library"), ("Ctrl+I / Ctrl+E", "import / export looks")]),
+        ("Panic", [("K", "Blackout: fade the output to black / back"),
+                   ("S", "Safe look: bring your safe look on now")]),
         ("Projects", [("Ctrl+S", "save the project"), ("Ctrl+Shift+S", "save the project as..."),
                       ("Ctrl+O", "open a project"), ("Ctrl+N", "new project")]),
         ("Effects", [("1 - 0", "turn the first ten effects on / off"), ("X", "randomize"), ("C", "clear the chain"),
@@ -1914,7 +1923,13 @@ def top_bar_key(app, item, pos, width, icon_only=False):
         name = text.split("  ", 1)
         text, tip = name[0], (f"{name[1]}\n{tip}" if len(name) > 1 else tip)
     if neon_button(f"{text}##{key}", col, V(width, width if icon_only else 0), active, tip):
-        if key == "upd":
+        if key in ("black", "safe") and app.midi_learn:
+            pass   # (MIDI learn: the click picks it to link)
+        elif key == "black":
+            app.toggle_blackout()
+        elif key == "safe":
+            app.go_safe()
+        elif key == "upd":
             app.restart_requested = True
         elif key == "flip":
             app.flip_preview = not app.flip_preview
@@ -1931,6 +1946,8 @@ def top_bar_key(app, item, pos, width, icon_only=False):
             app.midi_learn, app.learn_target = not app.midi_learn, None
         else:
             app.toggle_vcam()
+    if key in ("black", "safe"):
+        midi_spot(app, ("app", "blackout" if key == "black" else "safe"))
     if key == "midi":   # activity light: flickers while MIDI is coming in
         mn, mx = imgui.get_item_rect_min(), imgui.get_item_rect_max()
         led(imgui.get_window_draw_list(), V(mx.x - 7, mn.y + 7), CYAN, glfw.get_time() - app.midi_seen < .12, 2.4)
@@ -1950,6 +1967,13 @@ def top_bar_items(app):
         (f"{fa.ICON_FA_EXPAND}", False, CYAN, "fs", "Output fullscreen [F11]"),
         (f"{fa.ICON_FA_CAMERA}  {'LIVE' if app.vcam else 'Virtual cam'}", app.vcam is not None, MAGENTA, "vcam",
          "Send to the OBS Virtual Camera (Discord, Zoom, browsers)"),
+        (f"{fa.ICON_FA_SHIELD_HALVED}  Safe", False, CYAN, "safe",
+         "Safe look [S]: bring on your safe look now (and lift a blackout).\n"
+         + (f"Your safe look: {app.safe_look()}" if app.safe_look() else
+            "None yet: open a look tile's menu > Use as safe look") + "\nMIDI learn, then click this, for a pad"),
+        (f"{fa.ICON_FA_POWER_OFF}  Blackout", app.pipe.blackout, RED, "black",
+         "Blackout [K]: fade everything that goes out (output window, Spout, virtual cam, recording) to black.\n"
+         "Press again to fade back. MIDI learn, then click this, for a pad"),
     ]
     rec = app.recorder
     secs = rec.seconds() if rec.recording else 0
@@ -2378,7 +2402,16 @@ def source_picker(app, target, desc, src):
             method = ("smooth", "compatible")[m]
         if (30, 60)[rate] != desc.get("fps", 30) or method != desc.get("method", default_m):
             app.choose_source(target, {**desc, "fps": (30, 60)[rate], "method": method})
-    if src is not None and getattr(src, "fps", 0) and kind in ("camera", "screen", "window"):
+    lost = app.source_lost(target)
+    if lost:   # holding its last picture meanwhile; it comes back by itself
+        imgui.dummy(V(sc(LABEL_W) - 8, 0))
+        imgui.same_line()
+        imgui.text_colored(AMBER, f"{fa.ICON_FA_PLUG_CIRCLE_EXCLAMATION}  {lost}")
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("Unplugged, or another app using it? Its last picture holds on screen (black if it\n"
+                              "never sent one) and LumaTRX keeps trying to get it back by itself - plug it in\n"
+                              "again, or close the app that's using it.")
+    elif src is not None and getattr(src, "fps", 0) and kind in ("camera", "screen", "window"):
         imgui.dummy(V(sc(LABEL_W) - 8, 0))
         imgui.same_line()
         imgui.text_colored(DIM, f"receiving {src.fps:.0f} fps")
@@ -4200,6 +4233,15 @@ def preview(app):
     dl.add_rect(V(lo.x + 10, lo.y + 10), V(lo.x + 38 + tw, lo.y + 32), u32(BORDER), 3)
     led(dl, V(lo.x + 22, lo.y + 21), RED, live, 3.5)
     dl.add_text(S.bold, 12 * S.scale, V(lo.x + 31, lo.y + 14), u32(TEXT if live else DIM), chip)
+    if app.pipe.black_level > 0:   # Blackout: say so, big, so a black wall is never a mystery
+        imgui.push_font(S.bold, 22)
+        word = "BLACKOUT" if app.pipe.blackout else "BLACKOUT ENDING"
+        bw_ = imgui.calc_text_size(word).x
+        imgui.pop_font()
+        cx, cy = (lo.x + hi.x) / 2, (lo.y + hi.y) / 2
+        dl.add_rect_filled(V(cx - bw_ / 2 - 16, cy - 22), V(cx + bw_ / 2 + 16, cy + 22), u32(alpha(RED, .85)), 6)
+        dl.add_text(S.bold, 22 * S.scale, V(cx - bw_ / 2, cy - 13), u32(WHITE), word)
+        dl.add_text(V(cx - sc(70), cy + 26), u32(TEXT), "K or the Blackout key: back")
 
     if app.plate_at is not None:   # big countdown while the person steps out of frame
         left = max(0.0, app.plate_at - glfw.get_time())
@@ -5748,6 +5790,13 @@ def tiles(app, panel_h, with_deck=True):
                 open_timeline(app, name, "transition")
             if imgui.selectable(f"{fa.ICON_FA_TIMELINE}   Timeline...", False)[0]:
                 open_timeline(app, name)
+            is_safe = app.safe_look() == name
+            if imgui.selectable(f"{fa.ICON_FA_SHIELD_HALVED}   " + ("Safe look (click to unset)" if is_safe else
+                                                                   "Use as safe look"), is_safe)[0]:
+                app.set_safe_look(None if is_safe else name)
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("The look the Safe key [S] brings on straight away, for when something looks\n"
+                                  "wrong in front of a crowd. One per project.")
             if imgui.selectable(f"{fa.ICON_FA_FLOPPY_DISK}   Overwrite with current look", False)[0]:
                 app.save_preset(name)
             if imgui.selectable(f"{fa.ICON_FA_FILE_EXPORT}   Export this look...", False)[0]:

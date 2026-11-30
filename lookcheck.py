@@ -173,6 +173,8 @@ def clean_meta(meta):
     for k, (lo, hi) in dict(fade=(0.0, 600.0), hold=(0.0, 10_000.0)).items():
         if k in meta:
             out[k] = _num(meta[k], 0.0, lo, hi)
+    if meta.get("safe") is True:   # the project's safe look (the panic key brings it on)
+        out["safe"] = True
     return out
 
 

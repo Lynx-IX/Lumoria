@@ -133,6 +133,14 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   so nothing is overwritten. Exported looks don't include sources, so they work on anyone's setup. *Open project*
   also opens a playlist file, as a new untitled project.
 - **Sources:** *Input* has Source 1-4 (cameras, video files, images, screen capture).
+  - **When a source drops out** (a camera unplugged or taken by another app, a window closed, a screen after a
+    display change) its last picture holds - black if it never sent one, never the test pattern - and LumaTRX keeps
+    trying to get it back by itself: cameras are found again by name, even on another USB port. The Input card says
+    *reconnecting...* meanwhile, and a message says when it's back.
+- **Panic keys** (top bar, right): **Blackout** (`K`) fades everything that goes out - output window, Spout, virtual
+  cam, recording - to black in under half a second, and back on the second press (the preview says BLACKOUT).
+  **Safe** (`S`) brings on your *safe look* straight away and lifts a blackout: mark one look per project with its
+  tile menu > *Use as safe look*. Both can go on MIDI pads (MIDI learn, then click the key).
   - **Start from** (the top of the effect list, saved with each look): *Source 1* - the look starts from Source 1,
     full frame (what every look did before) - or *Black*: the look starts empty and you place each source yourself
     with Media Layers or source groups, any size and position. The chain's order is the stacking order: a layer
@@ -421,6 +429,7 @@ Strength blends either one with the original.
 
 ## Keys (control window)
 `F1` shows them all in the app.
+- **Panic:** `K` Blackout · `S` Safe look
 - **Looks:** `←` / `→` (or `N`) previous / next · `Shift`+click a tile to cue it · `↑` / `↓` cue previous / next ·
   `Enter` Take · `Home` / `End` first / last · `Space` play / pause the playlist ·
   `Delete` delete the highlighted look (asks first: `Enter` deletes, `Esc` keeps it) · `Ctrl+L` save the chain as
@@ -429,7 +438,9 @@ Strength blends either one with the original.
 - **Effects:** `1`–`0` toggle the first ten effects · `X` randomize · `C` clear · `Ctrl+Z` / `Ctrl+Y` undo / redo
 - **Tempo:** `T` tap · `B` this beat is beat 1 of the bar
 - **Output:** `R` record on / off · `O` show / hide the output window · `F11` output fullscreen (also double-click
-  the output window; `Esc` exits) · `M` flip the preview
+  the output window; `Esc` exits) · `M` flip the preview. The output window remembers its screen (found again by the
+  screen's name and resolution, so a projector on another port still counts), its place and size, and full screen:
+  the next launch puts it straight back. If that screen isn't connected, it opens as a window and says so.
 
 ## Adding effects
 Effects are GLSL fragment shaders in `effects.py`; add a dict to `EFFECTS` (and a category in `_CAT`)

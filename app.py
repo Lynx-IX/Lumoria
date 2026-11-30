@@ -412,6 +412,9 @@ class Pipeline:
         for name, unit in (("u_tex", 0), ("u_mask", 3)):
             set_u(self.alpha_prog, name, unit)
         self.alpha_vao = ctx.vertex_array(self.alpha_prog, [])
+        self.dark_prog = ctx.program(vertex_shader=E.VERT, fragment_shader=E.HEAD
+                                     + "uniform float u_k; void main(){ o = vec4(0., 0., 0., u_k); }")
+        self.dark_vao = ctx.vertex_array(self.dark_prog, [])
         self.alpha_out = None              # (edge softness, matte middle) while an eraser makes the background transparent
         self.slot_masks = [None] * 3       # SourceMask per Source 2-4, made when a source group needs one
         self.main_mask = None              # the texture on unit 3: the mask as the picture stands (see place_mask)
@@ -424,6 +427,8 @@ class Pipeline:
         self.scene_masks = []
         self.full_mask = ctx.texture((1, 1), 1, bytes([255]))   # a source's mask switched off: all of it is "person"
         self.mask_off = False              # Source 1's AI mask is set to Off (Input card)
+        self.blackout, self.black_level = False, 0.0   # Blackout: fading the output to black (0..1 how dark)
+        self.BLACK_FADE = 0.4                              # seconds for the fade either way
         self.start_black = False           # the look starts from black, not Source 1 full frame (its sources are
         #                                    all placed with Media Layers / source groups)
         self.src1_live, self.src1_asp = 0.0, 16 / 9   # Source 1 as a layer source: has a picture; its aspect
@@ -782,7 +787,27 @@ class Pipeline:
         self.seg_pbo_full = [self.seg_pbo_full[1], True]
         return ready
 
+    def forget_source(self):
+        """Drop Source 1's last picture (a newly chosen source shows black until its first frame)."""
+        if self.src_tex is not None:
+            self.src_tex.release()
+            self.src_tex = None
+
     def render(self, t, dt, level, test_pattern):
+        self.render_frame(t, dt, level, test_pattern)
+        # Blackout: everything that leaves (output window, Spout, virtual cam, recording) fades to black
+        step = dt / max(self.BLACK_FADE, 0.01)
+        self.black_level = min(1.0, self.black_level + step) if self.blackout else max(0.0, self.black_level - step)
+        if self.black_level > 0:
+            ctx = self.ctx
+            self.out.fbo.use()
+            ctx.enable(moderngl.BLEND)
+            ctx.blend_func = moderngl.ZERO, moderngl.ONE_MINUS_SRC_ALPHA   # out = out x (1 - level), alpha too
+            set_u(self.dark_prog, "u_k", ease(self.black_level))
+            self.dark_vao.render(vertices=3)
+            ctx.disable(moderngl.BLEND)
+
+    def render_frame(self, t, dt, level, test_pattern):
         ctx = self.ctx
         GL.glDisable(GL.GL_SCISSOR_TEST)  # left on by the imgui renderer
         ctx.disable(moderngl.BLEND | moderngl.DEPTH_TEST | moderngl.CULL_FACE)
@@ -809,7 +834,10 @@ class Pipeline:
             if xf >= 1.0:
                 self.src_fade = None
         set_u(p, "u_xf", xf)
-        self.src_vao.render(vertices=3)
+        if use_tex or test_pattern:
+            self.src_vao.render(vertices=3)
+        else:   # a source that hasn't sent a picture yet (a camera still connecting): black, not the test pattern
+            self.clean.fbo.clear(0.0, 0.0, 0.0, 1.0)
         # Source 1 as a layer source is this untouched feed, so it's frame-shaped
         self.src1_live, self.src1_asp = (1.0 if use_tex else 0.0), W / H
 
@@ -1259,6 +1287,11 @@ class OutputWindow:
         glfw.set_window_close_callback(self.win, self._on_close)
         glfw.set_key_callback(self.win, self._on_key)
         glfw.set_mouse_button_callback(self.win, self._on_click)
+        # where it is, kept up to date only when it moves / resizes / changes full screen: asking Windows about
+        # screens every few seconds (for the session save) clashed with the AI mask on the graphics card
+        self._state, self._state_due = None, True
+        glfw.set_window_pos_callback(self.win, lambda *_: self._moved())
+        glfw.set_window_size_callback(self.win, lambda *_: self._moved())
 
     def _on_close(self, win):
         glfw.set_window_should_close(win, False)
@@ -1292,7 +1325,78 @@ class OutputWindow:
                 return m
         return glfw.get_primary_monitor()
 
+    # --- remembered between launches: which screen (the projector), full screen or not, the window's place
+    @staticmethod
+    def monitor_key(m):
+        """A screen's name and resolution (a projector is found again by these, wherever Windows puts it)."""
+        name = glfw.get_monitor_name(m)
+        name = name.decode("utf8", "replace") if isinstance(name, bytes) else str(name)
+        mode = glfw.get_video_mode(m)
+        return dict(name=name, w=mode.size.width, h=mode.size.height)
+
+    @classmethod
+    def find_monitor(cls, want):
+        """The connected screen matching a saved one: same name and resolution, else the same name; or None."""
+        if not isinstance(want, dict):
+            return None
+        mons = glfw.get_monitors() or []
+        keys = [(m, cls.monitor_key(m)) for m in mons]
+        for test in (lambda k: k == {**k, **{x: want.get(x) for x in ("name", "w", "h")}},
+                     lambda k: k["name"] == want.get("name")):
+            hit = next((m for m, k in keys if test(k)), None)
+            if hit is not None:
+                return hit
+        return None
+
+    def _moved(self):
+        """It moved, resized or changed full screen: note where it is now (right away, so the regular session save
+        never has to ask Windows about screens)."""
+        self._state_due = True
+        self.state()
+
+    def state(self):
+        """Where the output is (for the session): the answer from its last move."""
+        if self._state_due or self._state is None:
+            full = glfw.get_window_monitor(self.win)
+            rect = self.saved if full and self.saved else (*glfw.get_window_pos(self.win),
+                                                           *glfw.get_window_size(self.win))
+            self._state = dict(fullscreen=bool(full), rect=[int(v) for v in rect],
+                               monitor=self.monitor_key(full or self._monitor_under_window()))
+            self._state_due = False
+        return dict(self._state, visible=self.visible)
+
+    def restore(self, st):
+        """Put the output back where it was: on the same screen, full screen if it was. Returns a note when that
+        screen isn't connected (it then opens as a window on the main screen), else None."""
+        if not isinstance(st, dict):
+            return None
+        note = None
+        mon = self.find_monitor(st.get("monitor"))
+        rect = st.get("rect")
+        if isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect):
+            x, y, w, h = (int(v) for v in rect)
+            if mon is not None and w >= 160 and h >= 90:   # only where that screen still is
+                glfw.set_window_pos(self.win, x, y)
+                glfw.set_window_size(self.win, w, h)
+        if st.get("fullscreen"):
+            if mon is not None:
+                self.saved = (*glfw.get_window_pos(self.win), *glfw.get_window_size(self.win))
+                mode = glfw.get_video_mode(mon)
+                glfw.set_window_monitor(self.win, mon, 0, 0, mode.size.width, mode.size.height, mode.refresh_rate)
+            else:
+                want = st.get("monitor") if isinstance(st.get("monitor"), dict) else {}
+                name = want.get("name", "its screen")
+                note = (f"The output was full screen on \"{name}\", which isn't connected: it's in a window for now "
+                        "(double-click it, or F11, for full screen)")
+        self.set_visible(bool(st.get("visible", True)))
+        self._moved()
+        return note
+
     def toggle_fullscreen(self):
+        self._toggle_fullscreen()
+        self._moved()
+
+    def _toggle_fullscreen(self):
         if glfw.get_window_monitor(self.win):
             glfw.set_window_monitor(self.win, None, *self.saved, 0)
         else:
@@ -1370,6 +1474,8 @@ class App:
         self.source_desc = {"kind": "test"}
         # Sources 2-4, shown by Media Layer effects
         self.extra, self.extra_desc = [None] * 3, [{"kind": "none"} for _ in range(3)]
+        # a screen or window that failed: when to try it again (target -> time); cameras retry by themselves
+        self.retry_at, self.was_lost = {}, {}
         self.screens = list_screens()
         self.windows, self.windows_t = [], 0.0   # open windows, refreshed while the source menu is open
         self.cropping = None   # while choosing a crop: dict(target, rect, before, drag)
@@ -1459,7 +1565,9 @@ class App:
         """Switch the main source (target "main") or Source 2-4 (target 0-2) to a description."""
         if self.cropping and self.cropping["target"] == target:
             self.cropping = None
+        self.retry_at.pop(target, None)
         if target == "main":
+            self.pipe.forget_source()   # a new source that never sends shows black, not the old one's last picture
             self.source_desc = desc
             self.set_source(open_source(desc, self.cameras), describe(desc))
             self.flip_preview = desc.get("kind") == "camera"
@@ -2110,7 +2218,7 @@ class App:
             return self.current_preset == key
         if scope == "app":
             return {"play": lambda: bool(self.auto_mode), "record": lambda: self.recorder.recording,
-                    "take": lambda: bool(self.cued or self.xf_live),
+                    "take": lambda: bool(self.cued or self.xf_live), "blackout": lambda: self.pipe.blackout,
                     "outro": lambda: bool(self.leaving)}.get(key, lambda: None)()
         c = self.midi_control(target)
         return bool(c[3]()) if c and c[0] == "toggle" else None
@@ -2180,9 +2288,12 @@ class App:
                 "cue_prev": ("trigger", 0, 1, None, lambda: self.cue_step(-1), "Cue previous look"),
                 "record": ("trigger", 0, 1, None, self.toggle_record, "Record on / off"),
                 "resync": ("trigger", 0, 1, None, lambda: self.resync_bar(), "Beat 1 (re-sync bar)"),
-                "main2": ("trigger", 0, 1, None, lambda: self.make_main(0), "Make Source 2 the main source"),
-                "main3": ("trigger", 0, 1, None, lambda: self.make_main(1), "Make Source 3 the main source"),
-                "main4": ("trigger", 0, 1, None, lambda: self.make_main(2), "Make Source 4 the main source"),
+                "main2": ("trigger", 0, 1, None, lambda: self.make_main(0), "Swap Source 2 into Source 1"),
+                "main3": ("trigger", 0, 1, None, lambda: self.make_main(1), "Swap Source 3 into Source 1"),
+                "main4": ("trigger", 0, 1, None, lambda: self.make_main(2), "Swap Source 4 into Source 1"),
+                "blackout": ("toggle", 0, 1, lambda: p.blackout, lambda v: self.toggle_blackout(bool(v)),
+                             "Blackout (fade the output to black / back)"),
+                "safe": ("trigger", 0, 1, None, lambda: self.go_safe(), "Safe look (bring it on now)"),
                 "tl_record": ("toggle", 0, 1, lambda: self.tl_recording, lambda v: self.set_tl_recording(v),
                               "Record into the look's timeline"),
             }.get(key)
@@ -3200,6 +3311,7 @@ class App:
                     record=dict(folder=self.rec_folder, format=self.rec_format, fps=self.rec_fps,
                                 sound=self.rec_sound),
                     source=self.source_desc, extra_sources=self.extra_desc,
+                    output=self.out_win.state(),
                     mask=dict(quality=self.mask_quality, refine=p.refine, stability=p.stability,
                               plate=p.plate_strength, plate_delay=self.plate_delay), spout=self.spout is not None,
                     effects=[self.item_to_dict(f) for f in p.order if not f.removing],
@@ -3261,6 +3373,9 @@ class App:
         dev = next((d for d, n in self.audio_devs if n == name), None) if name else None
         if dev is not None:
             self.audio.open(dev, name)
+        note = self.out_win.restore(data.get("output"))   # the projector: same screen, full screen if it was
+        if note:
+            self.flash(note, 8)
         if data.get("spout"):   # it was sending when LumaTRX closed: OBS is probably expecting it
             self.toggle_spout(True)
         if m.get("quality", self.mask_quality) != self.mask_quality:
@@ -3429,13 +3544,110 @@ class App:
             self.last_mask = mask
         return seg
 
+    # --- panic keys: for when something looks wrong in front of a crowd
+    def toggle_blackout(self, on=None):
+        """Fade everything that leaves (output window, Spout, virtual cam, recording) to black, or back."""
+        p = self.pipe
+        p.blackout = (not p.blackout) if on is None else bool(on)
+        self.flash("Blackout" if p.blackout else "Blackout off", 2)
+
+    def safe_look(self):
+        """The look marked "Use as safe look" (one per project), or None."""
+        return next((n for n in self.playlist if self.look_meta.get(n, {}).get("safe")), None)
+
+    def set_safe_look(self, name):
+        """Mark one look as the safe look (None: no safe look)."""
+        for meta in self.look_meta.values():
+            meta.pop("safe", None)
+        if name:
+            self.set_meta(name, safe=True)
+        else:
+            self.save_playlist()
+
+    def go_safe(self):
+        """Bring on the safe look straight away (and lift a blackout)."""
+        name = self.safe_look()
+        if not name:
+            self.flash("No safe look yet: a look tile's menu > Use as safe look", 5)
+            return
+        self.pipe.blackout = False
+        self.load_preset(name, now=True)
+        self.flash(f"Safe look: {name}", 2)
+
+    RETRY_SECS = 3.0   # a lost screen / window is looked for again this often
+
+    def source_lost(self, target):
+        """A short note when a chosen source isn't sending: lost and coming back, or None. The picture holds its
+        last frame meanwhile (black if it never had one) - never the test pattern."""
+        src, desc = self.source_of(target)
+        kind = desc.get("kind", "none")
+        if kind in ("none", "test"):
+            return None
+        if getattr(src, "lost", False):
+            return "reconnecting..."
+        if target in self.retry_at:
+            return "lost - looking for it again" if kind in ("screen", "window") else "couldn't open it"
+        return None
+
+    def lost_source(self, target, src, desc):
+        """A source failed: say so, and for a screen or window keep trying (it may come back: a window reopened,
+        a screen after a display change). Its last picture stays meanwhile."""
+        name = "Source 1" if target == "main" else f"Source {target + 2}"
+        self.flash(f"{name}: {src.error}" + (" - trying again..." if desc.get("kind") in ("screen", "window") else ""), 6)
+        try:
+            src.close()
+        except Exception:
+            pass
+        if target == "main":
+            self.source = None
+        else:
+            self.extra[target] = None
+        self.retry_at[target] = glfw.get_time() + self.RETRY_SECS
+
+    def retry_sources(self, t):
+        for target, when in list(self.retry_at.items()):
+            src, desc = self.source_of(target)
+            if src is not None or desc.get("kind") not in ("screen", "window"):
+                if src is not None or desc.get("kind") in ("none", "test"):
+                    self.retry_at.pop(target, None)   # replaced meanwhile (or gave up: a file that isn't there)
+                continue
+            if t < when:
+                continue
+            new = open_source(desc, self.cameras)
+            if new is None or new.error:   # still not there
+                if new is not None:
+                    new.close()
+                self.retry_at[target] = t + self.RETRY_SECS
+                continue
+            self.retry_at.pop(target, None)
+            if target == "main":
+                self.source = new
+                if self.segmenter:
+                    self.segmenter.reset()
+            else:
+                self.extra[target] = new
+            self.flash(f"{'Source 1' if target == 'main' else f'Source {target + 2}'} is back", 3)
+
+    def note_lost_cameras(self):
+        """Say once when a camera goes and when it comes back (the same camera: picking another isn't "back")."""
+        for target in ["main", 0, 1, 2]:
+            src, _desc = self.source_of(target)
+            lost = bool(getattr(src, "lost", False))
+            before = self.was_lost.get(target)
+            if before and before[0] is src and before[1] != lost or (not before or before[0] is not src) and lost:
+                name = "Source 1" if target == "main" else f"Source {target + 2}"
+                self.flash(f"{name}: {src.name} isn't sending - reconnecting (its last picture holds)"
+                           if lost else f"{name}: {src.name} is back", 6 if lost else 3)
+            self.was_lost[target] = (src, lost)
+
     def process(self, t):
         if self.source:
             if self.source.error:
-                self.flash(self.source.error)
-                self.set_source(None, "Test pattern")
+                self.lost_source("main", self.source, self.source_desc)
             elif (frame := self.source.latest()) is not None:
                 self.pipe.upload(frame)
+        self.retry_sources(t)
+        self.note_lost_cameras()
         if self.share_dialog or self.file_dialog:
             raise_dialogs()
         self.finish_share_dialog()
@@ -3449,10 +3661,8 @@ class App:
                 continue
             # a source no Media Layer is showing pauses (a whole-screen grab costs most of a CPU core)
             src.paused = slot not in used and not (self.cropping and self.cropping["target"] == slot)
-            if src.error:
-                self.flash(f"Source {slot + 2}: {src.error}")
-                self.extra[slot] = None
-                self.pipe.upload_media(slot, None)
+            if src.error:   # (its last picture stays in its layers meanwhile)
+                self.lost_source(slot, src, self.extra_desc[slot])
             elif (frame := src.latest()) is not None:
                 self.pipe.upload_media(slot, frame)
 
@@ -3536,7 +3746,8 @@ class App:
         self.morph_step(t)
         self.automate(t)
         self.timeline_step(t)
-        self.pipe.render(t, dt, level, self.source is None)
+        # the test pattern only when it's chosen (or nothing is): a lost source holds its last picture instead
+        self.pipe.render(t, dt, level, self.source_desc.get("kind", "test") in ("test", "none"))
         if seg and seg.loaded:
             # copy a frame every frame without waiting; hand the previous one over when the AI is free
             small = self.pipe.grab_small_async()

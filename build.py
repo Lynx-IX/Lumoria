@@ -21,6 +21,12 @@ def pyinstaller():
             "--distpath", "dist", "--workpath", "build", "--specpath", "build",
             "--add-data", f"{HERE}/assets;assets", "--add-data", f"{HERE}/models;models",
             "--add-data", f"{HERE}/samples;samples"]
+    # tester notes go to this Discord webhook (feedback.py); the file is kept out of git, so only builds made here
+    # carry it - a build without it saves notes instead of sending them
+    if os.path.exists(os.path.join(HERE, "feedback_webhook.txt")):
+        args += ["--add-data", f"{HERE}/feedback_webhook.txt;."]
+    else:
+        print("[build] no feedback_webhook.txt: tester notes will only be saved, not sent", flush=True)
     # packages with DLLs or data files PyInstaller can't see by reading the code
     for pkg in ("imgui_bundle", "onnxruntime", "glfw", "cv2_enumerate_cameras", "sounddevice",
                 "mss", "windows_capture", "av"):

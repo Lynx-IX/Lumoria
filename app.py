@@ -37,6 +37,7 @@ import effects as E
 import ui
 import audio as A
 from audio import AudioAnalyzer, list_inputs
+import feedback as FB
 import projects as PJ
 from shared import (AUTO_OFF, AUTO_PLAYLIST, AUTO_RANDOM, DATA, FROZEN, HERE, LOOK_MORPH, MOD_AUDIO, MOD_OFF, MOD_WAVE,
                     RESOLUTIONS, TRANSITIONS, VERSION, save_json, save_text)
@@ -3578,6 +3579,58 @@ class App:
             self.last_mask = mask
         return seg
 
+    # --- tester notes (feedback.py): F9 sends one to the developer's Discord, with a screenshot and the details
+    feedback_sender = None
+
+    def feedback_details(self):
+        """What helps with a report - and nothing private: source kinds only (no window titles, file names or
+        camera names), no looks' contents."""
+        p = self.pipe
+        info = p.ctx.info
+        chain = [it.name for it in walk(p.order) if not it.removing and getattr(it, "on", True)]
+        kinds = [f"{n}: {d.get('kind', 'none')}" for n, d in
+                 [(1, self.source_desc)] + [(i + 2, d) for i, d in enumerate(self.extra_desc)]
+                 if d.get("kind", "none") != "none"]
+        seg = self.segmenter
+        return {"LumaTRX": VERSION, "Windows": FB.system_line(),
+                "Graphics": f"{info.get('GL_RENDERER', '?')} ({info.get('GL_VERSION', '?')})",
+                "Frame rate": f"{self.fps} fps at {p.size[0]}x{p.size[1]}",
+                "Look": self.current_preset or "-", "Effects": ", ".join(chain)[:400] or "-",
+                "Start from": "black" if p.start_black else "Source 1",
+                "Sources": ", ".join(kinds) or "-",
+                "Audio input": "on" if self.audio.stream else ("reconnecting" if self.audio.lost else "off"),
+                "AI mask": f"{seg.kind}, {seg.ms_avg:.0f} ms" if seg and seg.loaded else "off",
+                "Output": ("window" if self.out_win.visible else "hidden") + (", Spout" if self.spout else "")
+                + (", virtual cam" if self.vcam else "") + (", recording" if self.recorder.recording else ""),
+                "Last crash": FB.crash_tail(os.path.join(DATA, "crash.log"))}
+
+    def send_feedback(self, note, name, png):
+        """Keep the note, and send it if this copy knows where to (the webhook file); the result comes back as a
+        message on screen."""
+        text = FB.compose(note, name, self.feedback_details())
+        try:
+            FB.save_copy(DATA, text, png)
+        except OSError:
+            pass
+        url = FB.webhook_url(HERE, DATA)
+        if not url:
+            self.flash("Your note is saved in the LumaTRX folder (sending isn't set up in this copy)", 5)
+        elif FB.Sender.too_soon():
+            self.flash("Saved - but only one note every 20 seconds is sent, so this one stays here", 5)
+        else:
+            self.feedback_sender = FB.Sender(url, text, png)
+            self.flash("Sending your note...", 3)
+
+    def check_feedback(self):
+        s = self.feedback_sender
+        if s is None or s.state == "sending":
+            return
+        self.feedback_sender = None
+        if s.state == "sent":
+            self.flash("Note sent - thank you!", 4)
+        else:
+            self.flash(f"Couldn't send the note ({s.error}). It's saved in the LumaTRX folder.", 7)
+
     # --- panic keys: for when something looks wrong in front of a crowd
     def toggle_blackout(self, on=None):
         """Fade everything that leaves (output window, Spout, virtual cam, recording) to black, or back."""
@@ -3763,6 +3816,7 @@ class App:
                 self.auto_step()
 
         self.watch_devices(t)
+        self.check_feedback()
         for msg in self.midi.poll():
             self.handle_midi(msg, t)
         self.crossfader_step()
@@ -4090,6 +4144,8 @@ def main():
             ctx.screen.use()
             ctx.clear(0.027, 0.027, 0.043, 1)
             impl.render(imgui.get_draw_data())
+            if ui.S.feedback_grab:   # F9: this frame, as it was, for the note's screenshot
+                ui.grab_feedback_shot(ctx, win)
             log_gl_errors("UI drawing")
             glfw.swap_buffers(win)
 

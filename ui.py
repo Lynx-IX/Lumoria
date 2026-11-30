@@ -169,7 +169,7 @@ def music_toggle(f):
 
 TOPBAR_H, PLAYLIST_SHUT_H, LABEL_W, GAP = 54, 52, 96, 6   # GAP: draggable seam between panels
 SETTINGS_FILE = os.path.join(DATA, "ui_settings.json")
-LAYOUT_DEFAULTS = dict(sidebar_w=410.0, playlist_h=196.0, playlist_open=True, scale=1.0, card_cols=0,
+LAYOUT_DEFAULTS = dict(feedback_name="", sidebar_w=410.0, playlist_h=196.0, playlist_open=True, scale=1.0, card_cols=0,
                        theme="Console", accent=0, side_tab=0, welcomed=False,
                        card_warnings=0, fx_view=1, fx_keep=0, fx_layout=0, num_boxes=1, auto_buttons=1,
                        layout=0, panels={}, panels_shut=[])
@@ -180,6 +180,7 @@ CARD_MAX_W = 720   # an effect card never gets wider than this (long sliders are
 class _State:
     font = bold = None
     sidebar_w, playlist_h, playlist_open, scale = 410.0, 196.0, True, 1.0   # remembered layout
+    feedback_name = ""             # a tester's name on their notes (remembered)
     card_cols = 0                  # effect card grid columns, 0 = auto from the sidebar width
     theme, accent = "Console", 0   # interface theme (THEMES) and light colour (ACCENTS index)
     card_warnings = 0              # "hidden by" notes on cards: 0 full text, 1 icon only, 2 off
@@ -206,6 +207,11 @@ class _State:
     pending_move = None            # (item uid, destination list, index or None) from a card drag/menu
     open_save = False              # open the "save look" popup next frame
     library_open = False           # the Looks library window
+    feedback_grab = False          # F9: take this frame as the note's screenshot, then open the note box
+    feedback_open = False
+    feedback_png = None            # the screenshot (PNG bytes)
+    feedback_note = ""
+    feedback_shot_on = True        # send the screenshot with it (it may show people from a camera)
     library_query = ""
     library_thumbs = {}            # library look path -> (texture, file time)
     title = None                   # the main window's title as last set
@@ -750,6 +756,7 @@ def draw(app):
     welcome(app)
     delete_prompt(app)
     project_prompt(app)
+    feedback_box(app)
     library_window(app)
     window_title(app)
     keys_sheet()
@@ -1457,6 +1464,8 @@ def shortcuts(app):
         return
     if pressed(imgui.Key.f1):
         S.show_keys = True
+    if pressed(imgui.Key.f9) and not S.feedback_open:
+        S.feedback_grab = True
     if pressed(imgui.Key.delete):
         if app.current_preset in app.playlist:
             S.confirm_delete = app.current_preset
@@ -1641,6 +1650,78 @@ def library_window(app):
     imgui.end()
 
 
+def grab_feedback_shot(ctx, win):
+    """The screen as it is right now (F9 was just pressed), for the note - at most 1600 px wide."""
+    S.feedback_grab = False
+    try:
+        w, h = glfw.get_framebuffer_size(win)
+        img = np.frombuffer(ctx.screen.read(viewport=(0, 0, w, h), components=3), np.uint8).reshape(h, w, 3)[::-1]
+        img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        if w > 1600:
+            img = cv2.resize(img, (1600, int(h * 1600 / w)), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", img)
+        S.feedback_png = buf.tobytes() if ok else None
+    except Exception:
+        S.feedback_png = None
+    S.feedback_open = True
+
+
+def feedback_box(app):
+    """F9: a note for the developer - what happened, your name (remembered), the screenshot on or off - sent with
+    the details that help (version, graphics card, effects, sources' kinds, the last crash)."""
+    if not S.feedback_open:
+        return
+    import feedback as FB
+    A = app_module()
+    if not imgui.is_popup_open("Send feedback"):
+        imgui.open_popup("Send feedback")
+    vp = imgui.get_main_viewport()
+    imgui.set_next_window_pos(V(vp.pos.x + vp.size.x / 2, vp.pos.y + vp.size.y / 2), 0, V(0.5, 0.5))
+    if not imgui.begin_popup_modal("Send feedback", None, imgui.WindowFlags_.always_auto_resize
+                                   | imgui.WindowFlags_.no_title_bar | imgui.WindowFlags_.no_move)[0]:
+        S.feedback_open = False
+        return
+    can_send = FB.webhook_url(A.HERE, A.DATA) is not None
+    bold(f"{fa.ICON_FA_COMMENT_DOTS}  A note for the developer", 16)
+    imgui.text_colored(DIM, "What happened, what you expected, what felt good or confusing:")
+    if imgui.is_window_appearing():
+        imgui.set_keyboard_focus_here()
+    w = sc(520)
+    _, S.feedback_note = imgui.input_text_multiline("##fbnote", S.feedback_note, V(w, sc(150)))
+    left = FB.MAX_NOTE - len(S.feedback_note)
+    imgui.text_colored(RED if left < 0 else DIM, f"{max(left, 0)} characters left" if left >= 0 else
+                       "Too long: the end will be cut off")
+    label("Your name")
+    imgui.set_next_item_width(sc(260))
+    changed, S.feedback_name = imgui.input_text_with_hint("##fbname", "optional", S.feedback_name)
+    if changed:
+        save_layout()
+    _, S.feedback_shot_on = imgui.checkbox("Include a screenshot of LumaTRX", S.feedback_shot_on and S.feedback_png
+                                           is not None)
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("The window as it was when you pressed F9. Untick it if the picture shows people\n"
+                          "or anything you'd rather not share.")
+    imgui.text_colored(DIM, "Also sent: LumaTRX version, Windows version, graphics card, frame rate, the effects in\n"
+                            "use, what kind of sources (not their names), and the last crash if there was one.")
+    if not can_send:
+        imgui.text_colored(AMBER, "Sending isn't set up in this copy: your note is saved in the LumaTRX folder.")
+    imgui.spacing()
+    bw = sc(160)
+    send = neon_button(f"{fa.ICON_FA_PAPER_PLANE}  {'Send' if can_send else 'Save'}##fb", CYAN, V(bw, 0))
+    imgui.same_line(0, 8)
+    cancel = neon_button("Cancel  [Esc]##fb", DIM, V(bw, 0)) or imgui.is_key_pressed(imgui.Key.escape, False)
+    if send and S.feedback_note.strip():
+        app.send_feedback(S.feedback_note, S.feedback_name, S.feedback_png if S.feedback_shot_on else None)
+        S.feedback_note = ""
+    elif send:
+        app.flash("Write a few words first", 2)
+        send = False
+    if send or cancel:
+        S.feedback_open, S.feedback_png = False, None
+        imgui.close_current_popup()
+    imgui.end_popup()
+
+
 def delete_prompt(app):
     """'Delete look X?': Enter or the Delete button confirms, Esc or Cancel keeps it."""
     name = S.confirm_delete
@@ -1681,6 +1762,7 @@ KEYS = [("Looks", [("Click a tile", "fire that look"), ("<- / ->  or  N", "previ
                    ("Home / End", "first / last look"), ("Space", "play / pause the playlist"),
                    ("Delete", "delete the highlighted look (asks first)"), ("Ctrl+L", "save the chain as a new look"),
                    ("Ctrl+B", "Looks library"), ("Ctrl+I / Ctrl+E", "import / export looks")]),
+        ("Testing", [("F9", "send a note to the developer (with a screenshot)")]),
         ("Panic", [("K", "Blackout: fade the output to black / back"),
                    ("S", "Safe look: bring your safe look on now")]),
         ("Projects", [("Ctrl+S", "save the project"), ("Ctrl+Shift+S", "save the project as..."),
@@ -2051,6 +2133,8 @@ def file_menu(app):
             os.startfile(app.rec_folder)
         if item(fa.ICON_FA_GEAR, "Settings..."):
             S.settings_open = S.settings_focus = True
+        if item(fa.ICON_FA_COMMENT_DOTS, "Send feedback to the developer...", "F9"):
+            S.feedback_grab = True
         if item(fa.ICON_FA_KEYBOARD, "Keyboard shortcuts", "F1"):
             S.show_keys = True
         imgui.separator()

@@ -142,6 +142,12 @@ They live in `samples/`; the welcome (Settings > About > Show the welcome again)
   plugged in when LumaTRX started. The Audio card says *reconnecting...* meanwhile; picking another input or Off
   stops the wait. MIDI controllers unplugged and plugged back in are reopened (button lights too), so pads and knobs
   keep working.
+- **Tester notes (F9):** *File > Send feedback to the developer* (or F9) takes a screenshot of the window as it is,
+  then opens a note box: what happened, your name (remembered), the screenshot on or off. It's sent with the version,
+  Windows, graphics card, frame rate, the effects in use, the kinds of sources (not their names) and the last crash,
+  to the developer's Discord through a webhook link kept in `feedback_webhook.txt` (not in git: `build.py` puts it
+  into the installer). Every note is also saved in the data folder's `feedback` folder; at most one is sent every
+  20 seconds. A copy without the link only saves.
 - **Panic keys** (top bar, right): **Blackout** (`K`) fades everything that goes out - output window, Spout, virtual
   cam, recording - to black in under half a second, and back on the second press (the preview says BLACKOUT).
   **Safe** (`S`) brings on your *safe look* straight away and lifts a blackout: mark one look per project with its
@@ -434,7 +440,7 @@ Strength blends either one with the original.
 
 ## Keys (control window)
 `F1` shows them all in the app.
-- **Panic:** `K` Blackout · `S` Safe look
+- **Panic:** `K` Blackout · `S` Safe look · `F9` send a note to the developer
 - **Looks:** `←` / `→` (or `N`) previous / next · `Shift`+click a tile to cue it · `↑` / `↓` cue previous / next ·
   `Enter` Take · `Home` / `End` first / last · `Space` play / pause the playlist ·
   `Delete` delete the highlighted look (asks first: `Enter` deletes, `Esc` keeps it) · `Ctrl+L` save the chain as

@@ -88,6 +88,14 @@ def free_path(folder, name, ext):
     return path
 
 
+def next_numbered(folder, base, ext):
+    """'base 1', 'base 2'...: the first one with no file in folder (the default name for a new playlist)."""
+    k = 1
+    while os.path.exists(os.path.join(folder, f"{base} {k}{ext}")):
+        k += 1
+    return f"{base} {k}"
+
+
 def library_looks(folder):
     """[(name, path)] of the looks in the library, by name."""
     try:
@@ -95,3 +103,87 @@ def library_looks(folder):
     except OSError:
         return []
     return sorted(((f[:-len(LOOK_EXT)], os.path.join(folder, f)) for f in files), key=lambda x: x[0].lower())
+
+
+# --- Organising the library: folders are real sub-folders of the Looks folder (one level deep), so they also make
+# sense in Explorer. "" is the Looks folder itself.
+def library_folders(root):
+    """The library's folder names, by name ("" not included)."""
+    try:
+        return sorted((d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))), key=str.lower)
+    except OSError:
+        return []
+
+
+def all_library_looks(root):
+    """[(name, path, folder)] of every look in the library and its folders, by name."""
+    out = [(n, p, "") for n, p in library_looks(root)]
+    for sub in library_folders(root):
+        out += [(n, p, sub) for n, p in library_looks(os.path.join(root, sub))]
+    return sorted(out, key=lambda x: (x[0].lower(), x[2].lower()))
+
+
+def make_folder(root, name):
+    """A new library folder (a number added if the name is taken); its path."""
+    path = free_path(root, safe_name(name, "New folder"), "")
+    os.makedirs(path)
+    return path
+
+
+def _rewrite_look(src, dst, name):
+    """Copy a look file to dst with its name set to name."""
+    with open(src, encoding="utf8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("not a LumaTRX look")
+    data["name"] = name
+    with open(dst, "w", encoding="utf8") as fh:
+        json.dump(data, fh)
+
+
+def rename_look(path, new_name):
+    """Rename a library look (file and the name inside it); its new path. ValueError if the name is taken."""
+    name = safe_name(new_name)
+    dst = os.path.join(os.path.dirname(path), name + LOOK_EXT)
+    if os.path.normcase(dst) == os.path.normcase(path):
+        return path
+    if os.path.exists(dst):
+        raise ValueError(f"there's already a look called '{name}' here")
+    _rewrite_look(path, dst, name)
+    os.remove(path)
+    return dst
+
+
+def duplicate_look(path):
+    """A copy of a library look next to it, as 'Name (2)'; its path."""
+    dst = free_path(os.path.dirname(path), name_of(path), LOOK_EXT)
+    _rewrite_look(path, dst, name_of(dst))
+    return dst
+
+
+def move_look(path, root, folder):
+    """Move a library look into a library folder ("" = the Looks folder); its new path (numbered if taken)."""
+    dest = os.path.join(root, folder) if folder else root
+    if os.path.normcase(os.path.dirname(path)) == os.path.normcase(dest):
+        return path
+    os.makedirs(dest, exist_ok=True)
+    dst = free_path(dest, name_of(path), LOOK_EXT)
+    _rewrite_look(path, dst, name_of(dst))
+    os.remove(path)
+    return dst
+
+
+def bury_look(path, deleted_dir, stamp):
+    """Move a library look to Recently deleted, marked with when; its path there."""
+    with open(path, encoding="utf8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("not a LumaTRX look")
+    data.setdefault("name", name_of(path))
+    data["deleted"] = stamp
+    os.makedirs(deleted_dir, exist_ok=True)
+    dst = os.path.join(deleted_dir, f"{safe_name(name_of(path))} ({stamp}){LOOK_EXT}")
+    with open(dst, "w", encoding="utf8") as fh:
+        json.dump(data, fh)
+    os.remove(path)
+    return dst

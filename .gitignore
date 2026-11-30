@@ -30,3 +30,4 @@ Documents/
 
 # the Discord link for tester notes (feedback.py): kept out of the public code, put into the installer by build.py
 feedback_webhook.txt
+Recently deleted/

@@ -446,7 +446,7 @@ Strength blends either one with the original.
   `Delete` delete the highlighted look (asks first: `Enter` deletes, `Esc` keeps it) · `Ctrl+L` save the chain as
   a new look · `Ctrl+B` Looks library · `Ctrl+I` / `Ctrl+E` import / export looks
 - **Projects:** `Ctrl+S` save · `Ctrl+Shift+S` save as · `Ctrl+O` open · `Ctrl+N` new
-- **Effects:** `1`–`0` toggle the first ten effects · `X` randomize · `C` clear · `Ctrl+Z` / `Ctrl+Y` undo / redo
+- **Effects:** `1`–`0` toggle the first ten effects · `X` randomize · `C` clear · `Ctrl+Z` / `Ctrl+Y` undo / redo (effects, Start from, sources and their AI mask, the playlist's order; only what changed is put back, so undoing an effect never reopens a camera). Deleted looks wait in *File > Recently deleted looks* (the last 50), with Restore.
 - **Tempo:** `T` tap · `B` this beat is beat 1 of the bar
 - **Output:** `R` record on / off · `O` show / hide the output window · `F11` output fullscreen (also double-click
   the output window; `Esc` exits) · `M` flip the preview. The output window remembers its screen (found again by the

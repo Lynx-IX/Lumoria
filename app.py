@@ -70,6 +70,8 @@ PLAYLIST_FILE = os.path.join(PRESET_DIR, "_playlist.json")
 LIBRARY_DIR, PROJECTS_DIR = PJ.folders(DATA, FROZEN and "--selftest" not in sys.argv)
 MIDI_FILE = os.path.join(DATA, "midi_map.json")   # MIDI mappings (global, not per look)
 MIDI_OUT_FILE = os.path.join(DATA, "midi_out.json")   # which MIDI outputs get button lights (see midi_feedback)
+DELETED_DIR = os.path.join(DATA, "Recently deleted")   # deleted looks wait here (Restore brings one back)
+DELETED_KEEP = 50                                    # how many are kept (the oldest go first)
 RUNNING_FILE = os.path.join(DATA, ".running")   # exists while LumaTRX runs (see App.unclean)
 VCAM_FPS = 60
 DEFAULT_COLOURS = [(1.0, 0.16, 0.6), (0.55, 0.2, 1.0), (0.0, 0.9, 1.0)]   # starting "Custom" palette
@@ -230,6 +232,9 @@ class Effect:
             objs += [o for k in ("update", "draw") for o in self.points[k]] + self.points["pos"]
         if self.mesh:
             objs += [self.mesh["prog"], self.mesh["vao"], self.mesh["vbo"]]
+        if getattr(self, "acc", None) is not None:   # its "Affects: Chosen" layer (full-size: the long-run leak)
+            objs.append(self.acc)
+            self.acc = None
         for o in objs:
             o.release()
 
@@ -568,6 +573,25 @@ class Pipeline:
             t.release()
         g.ping = [Target(self.ctx, *self.size) for _ in range(2)]
         g.src = Target(self.ctx, *self.size)
+        if not hasattr(self, "live_groups"):
+            self.live_groups = set()
+        self.live_groups.add(g)
+
+    def sweep_groups(self):
+        """Hand back the pictures of groups that are in neither the running look nor the one fading out. Every
+        look load builds its groups anew, so without this each one left three full-size pictures behind on the
+        graphics card (the slow climb in long runs). A group that's used again just gets new ones."""
+        live = getattr(self, "live_groups", None)
+        if not live:
+            return
+        keep = {id(g) for g in walk(self.order)}
+        if self.outgoing:
+            keep |= {id(g) for g in walk(self.outgoing["order"])}
+        for g in [g for g in live if id(g) not in keep]:
+            for t in g.ping + ([g.src] if g.src else []):
+                t.release()
+            g.ping, g.src = [], None
+            live.discard(g)
 
     # --- chain structure
     def container_of(self, item, items=None):
@@ -892,6 +916,7 @@ class Pipeline:
             for f in walk(self.order):
                 f.xf_keep = False
             self.outgoing = og = None
+        self.sweep_groups()   # (cheap: a walk over the chain)
         grow = og is not None and og["style"] == 1
         start = self.black.tex if self.start_black else self.clean.tex
         inp = self.run_chain(self.order, start, self.ping, ease(p) if grow else 1.0)
@@ -1477,6 +1502,7 @@ class App:
         self.extra, self.extra_desc = [None] * 3, [{"kind": "none"} for _ in range(3)]
         # a screen or window that failed: when to try it again (target -> time); cameras retry by themselves
         self.retry_at, self.was_lost = {}, {}
+        self.started = time.monotonic()   # for tester notes: how long it had been running
         self.screens = list_screens()
         self.windows, self.windows_t = [], 0.0   # open windows, refreshed while the source menu is open
         self.cropping = None   # while choosing a crop: dict(target, rect, before, drag)
@@ -1693,14 +1719,15 @@ class App:
             self.project_dirty = self.project_fingerprint() != self.project["saved"]
 
     def start_projects(self):
-        """At start-up. The first start with projects turns the playlist you have into the project "My looks"
+        """At start-up. The first start with projects turns the playlist you have into the project "Playlist 1"
         (opened) and copies its looks into the library, so nothing has to be redone."""
         if not self.load_project_state():
             os.makedirs(PROJECTS_DIR, exist_ok=True)
             if self.playlist:
                 for name in self.playlist:
                     self.add_to_library(name)
-                self.save_project(PJ.free_path(PROJECTS_DIR, "My looks", PJ.PROJECT_EXT), quiet=True)
+                name = PJ.next_numbered(PROJECTS_DIR, "Playlist", PJ.PROJECT_EXT)
+                self.save_project(os.path.join(PROJECTS_DIR, name + PJ.PROJECT_EXT), quiet=True)
             else:
                 self.save_project_state()
         self.check_project()
@@ -1848,8 +1875,9 @@ class App:
 
     def ask_save_project_as(self):
         os.makedirs(PROJECTS_DIR, exist_ok=True)
-        default = os.path.join(PROJECTS_DIR, PJ.safe_name(
-            self.project_name() if self.project["path"] else "My project", "My project") + PJ.PROJECT_EXT)
+        name = (self.project_name() if self.project["path"] else
+                PJ.next_numbered(PROJECTS_DIR, "Playlist", PJ.PROJECT_EXT))   # untitled: Playlist 1, 2...
+        default = os.path.join(PROJECTS_DIR, PJ.safe_name(name, "Playlist") + PJ.PROJECT_EXT)
         self.share_dialog = ("save_project", pfd.save_file("Save project as", default,
                                                            ["LumaTRX project", "*" + PJ.PROJECT_EXT]), None)
 
@@ -2126,7 +2154,8 @@ class App:
         except OSError:
             pass
 
-    # --- undo / redo: the effect chain (effects, groups, every setting), snapshotted once a change settles
+    # --- undo / redo: the effect chain (effects, groups, every setting), what the look starts from, the sources
+    # (and each one's AI mask) and the playlist's order - snapshotted once a change settles
     UNDO_STEPS = 100
 
     def chain_state(self):
@@ -2135,7 +2164,29 @@ class App:
             if "children" in e:
                 e["children"] = [strip(c) for c in e["children"]]
             return e
-        return json.dumps([strip(self.item_to_dict(f)) for f in self.pipe.order if not f.removing], sort_keys=True)
+        return json.dumps(dict(chain=[strip(self.item_to_dict(f)) for f in self.pipe.order if not f.removing],
+                               start=self.pipe.start_black,
+                               sources=[self.source_desc] + list(self.extra_desc),
+                               playlist=list(self.playlist)), sort_keys=True)
+
+    def apply_undo_state(self, state):
+        """Put a snapshot back - only the parts that differ, so undoing an effect tweak never reopens a camera."""
+        data = json.loads(state)
+        if isinstance(data, list):   # (a chain-only snapshot)
+            data = dict(chain=data)
+        self.apply_look(dict(version=2, effects=data.get("chain", []),
+                             **({"start": "black"} if data.get("start") else {})))
+        sources = data.get("sources")
+        if isinstance(sources, list) and len(sources) == 4:
+            for target, desc in zip(["main", 0, 1, 2], sources):
+                _src, now = self.source_of(target)
+                if isinstance(desc, dict) and desc != now:
+                    self.choose_source(target, dict(desc))
+        order = data.get("playlist")
+        if isinstance(order, list) and order != self.playlist:   # (looks deleted since stay deleted: Recently deleted)
+            kept = [n for n in order if n in self.playlist]
+            self.playlist = kept + [n for n in self.playlist if n not in kept]
+            self.save_playlist()
 
     def track_undo(self, t, force=False):
         """Record a step once the chain has stopped changing for half a second (a knob turned, a slider dragged
@@ -2161,7 +2212,7 @@ class App:
             return
         dst.append(self.undo_committed)
         state = src.pop()
-        self.apply_look(dict(version=2, effects=json.loads(state)))
+        self.apply_undo_state(state)
         for g in walk(self.pipe.order):   # rebuilt groups shouldn't fade in again
             if isinstance(g, Group) and g.on:
                 g.mix = 1.0
@@ -2767,6 +2818,8 @@ class App:
         self.thumb_tried.add(name)
 
     def delete_preset(self, name):
+        """Take a look out of the playlist. It goes to Recently deleted first (Restore brings it back)."""
+        self.keep_deleted(name)
         for path in (os.path.join(PRESET_DIR, name + ".json"), self.thumb_path(name)):
             try:
                 os.remove(path)
@@ -2778,6 +2831,74 @@ class App:
             self.save_playlist()
         if self.current_preset == name:
             self.current_preset = None
+
+    # --- Recently deleted: a deleted look waits here as a look file (with its thumbnail, transition and timing)
+    def keep_deleted(self, name):
+        try:
+            pkg = self.look_package(name)
+        except (OSError, ValueError):
+            return None
+        stamp = time.strftime("%Y-%m-%d %H-%M-%S")
+        path = os.path.join(DELETED_DIR, f"{PJ.safe_name(name)} ({stamp}){self.LOOK_EXT}")
+        try:
+            os.makedirs(DELETED_DIR, exist_ok=True)
+            save_json(path, dict(lumatrx="look", version=1, deleted=stamp, **pkg))
+        except OSError:
+            return None
+        self.trim_deleted()
+        return path
+
+    def trim_deleted(self):
+        for old, _n, _w in self.deleted_looks()[DELETED_KEEP:]:   # only the newest are kept
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+    def delete_library_look(self, path):
+        """Take a look out of the Looks library into Recently deleted (projects keep their own copies)."""
+        try:
+            dst = PJ.bury_look(path, DELETED_DIR, time.strftime("%Y-%m-%d %H-%M-%S"))
+        except (OSError, ValueError) as e:
+            self.flash(f"Couldn't delete it: {e}", 5)
+            return None
+        self.trim_deleted()
+        self.flash(f"Moved '{PJ.name_of(path)}' to Recently deleted (File menu)", 3)
+        return dst
+
+    def deleted_looks(self):
+        """[(path, look name, when deleted)], newest first."""
+        out = []
+        try:
+            files = [f for f in os.listdir(DELETED_DIR) if f.lower().endswith(self.LOOK_EXT)]
+        except OSError:
+            return []
+        for f in files:
+            path = os.path.join(DELETED_DIR, f)
+            try:
+                with open(path, encoding="utf8") as fh:
+                    data = json.load(fh)
+                out.append((path, str(data.get("name", f)), str(data.get("deleted", ""))))
+            except (OSError, ValueError, AttributeError):
+                continue
+        return sorted(out, key=lambda x: x[2], reverse=True)
+
+    def restore_deleted(self, path):
+        """Bring a deleted look back to the end of the playlist (a name in use gets a number)."""
+        try:
+            added = self.import_looks(path)
+        except (OSError, ValueError) as e:
+            self.flash(f"Couldn't restore it: {e}", 5)
+            return None
+        if added:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self.check_project()
+            self.flash(f"Restored '{added[0]}' to the playlist", 3)
+            return added[0]
+        return None
 
     def load_preset(self, name, now=False, jump=False):
         """Fire a look. If the look on air has an outro, it plays that first (see plan_leave). Otherwise, with launch
@@ -3602,6 +3723,8 @@ class App:
                 "AI mask": f"{seg.kind}, {seg.ms_avg:.0f} ms" if seg and seg.loaded else "off",
                 "Output": ("window" if self.out_win.visible else "hidden") + (", Spout" if self.spout else "")
                 + (", virtual cam" if self.vcam else "") + (", recording" if self.recorder.recording else ""),
+                "Memory": ui.memory_text(),
+                "Running for": f"{(time.monotonic() - self.started) / 60:.0f} min",
                 "Last crash": FB.crash_tail(os.path.join(DATA, "crash.log"))}
 
     def send_feedback(self, note, name, png):

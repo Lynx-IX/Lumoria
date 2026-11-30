@@ -172,7 +172,7 @@ SETTINGS_FILE = os.path.join(DATA, "ui_settings.json")
 LAYOUT_DEFAULTS = dict(feedback_name="", sidebar_w=410.0, playlist_h=196.0, playlist_open=True, scale=1.0, card_cols=0,
                        theme="Console", accent=0, side_tab=0, welcomed=False,
                        card_warnings=0, fx_view=1, fx_keep=0, fx_layout=0, num_boxes=1, auto_buttons=1,
-                       layout=0, panels={}, panels_shut=[])
+                       layout=0, panels={}, panels_shut=[], show_mem=0)
 CARD_MIN_W = 300   # auto grid: a new column of effect cards appears whenever this much more width fits
 CARD_MAX_W = 720   # an effect card never gets wider than this (long sliders are harder to set finely)
 
@@ -190,6 +190,7 @@ class _State:
     welcome_open = False
     fx_view = 1                    # Effects tab: 0 cards, 1 outline (the default) (a list, with the open effect(s) below it)
     num_boxes = 1                  # a number box beside each wide slider, to type an exact value
+    show_mem = 0                   # LumaTRX's memory in the top bar's readout (it's always in the readout's tooltip)
     auto_buttons = 1               # an Automate button at the end of each automatable slider (0: right-click only)
     fx_keep = 0                    # outline: 0 opening an effect closes the others, 1 keeps them open
     fx_layout = 0                  # outline: 0 auto (beside the list when wide, else under its row), 1 under the row, 2 beside
@@ -207,6 +208,7 @@ class _State:
     pending_move = None            # (item uid, destination list, index or None) from a card drag/menu
     open_save = False              # open the "save look" popup next frame
     library_open = False           # the Looks library window
+    deleted_open = False           # the Recently deleted window
     feedback_grab = False          # F9: take this frame as the note's screenshot, then open the note box
     feedback_open = False
     feedback_png = None            # the screenshot (PNG bytes)
@@ -757,6 +759,7 @@ def draw(app):
     delete_prompt(app)
     project_prompt(app)
     feedback_box(app)
+    deleted_window(app)
     library_window(app)
     window_title(app)
     keys_sheet()
@@ -1722,6 +1725,37 @@ def feedback_box(app):
     imgui.end_popup()
 
 
+def deleted_window(app):
+    """File > Recently deleted looks: the looks deleted lately (newest first, the last 50), each with Restore."""
+    if not S.deleted_open:
+        return
+    vp = imgui.get_main_viewport()
+    imgui.set_next_window_size(V(sc(460), sc(380)), imgui.Cond_.first_use_ever)
+    imgui.set_next_window_pos(V(vp.pos.x + vp.size.x / 2, vp.pos.y + vp.size.y / 2), imgui.Cond_.first_use_ever,
+                              V(0.5, 0.5))
+    opened, S.deleted_open = imgui.begin(f"{fa.ICON_FA_TRASH_ARROW_UP}  Recently deleted looks###deleted", True)
+    if not opened:
+        imgui.end()
+        return
+    looks = app.deleted_looks()
+    if not looks:
+        imgui.text_colored(DIM, "Nothing here: looks you delete wait here, so they can come back.")
+    else:
+        imgui.text_colored(DIM, "Restore puts a look back at the end of this project's playlist.")
+        imgui.separator()
+    for path, name, when in looks:
+        imgui.push_id(path)
+        imgui.align_text_to_frame_padding()
+        imgui.text(name)
+        imgui.same_line()
+        imgui.text_colored(DIM, f"deleted {when}")
+        imgui.same_line(imgui.get_window_width() - sc(110))
+        if neon_button(f"{fa.ICON_FA_ROTATE_LEFT}  Restore", CYAN, V(sc(96), 0)):
+            app.restore_deleted(path)
+        imgui.pop_id()
+    imgui.end()
+
+
 def delete_prompt(app):
     """'Delete look X?': Enter or the Delete button confirms, Esc or Cancel keeps it."""
     name = S.confirm_delete
@@ -1736,8 +1770,8 @@ def delete_prompt(app):
         S.confirm_delete = None
         return
     bold(f"Delete \"{name}\"?", 16)
-    imgui.text_colored(DIM, "It's removed from this project's playlist (a copy stays in the Looks library\n"
-                            "if you saved it with Save look).")
+    imgui.text_colored(DIM, "It's taken out of this project's playlist and kept in Recently deleted (File menu),\n"
+                            "so you can bring it back.")
     imgui.spacing()
     w = sc(150)
     yes = neon_button(f"{fa.ICON_FA_TRASH}  Delete  [Enter]##del", RED, V(w, 0))
@@ -1907,6 +1941,8 @@ def top_bar(app):
     readout = f"{w}x{h}  {app.fps:>3} FPS"
     if S.load is None:
         S.load = sysload.SysLoad()
+    if S.show_mem and S.load.ram_mb is not None:   # Settings > Interface > Memory
+        readout += f"  MEM {S.load.ram_mb:.0f}M" + (f" {S.load.vram_mb / 1024:.1f}G" if S.load.vram_mb else "")
     loads = [(n, v) for n, v in (("CPU", S.load.cpu), ("GPU", S.load.gpu)) if v is not None]
     label_ = app.source_label if len(app.source_label) <= 34 else app.source_label[:33] + "..."
     rw = readout_width(label_, readout, loads)
@@ -1970,6 +2006,15 @@ def readout_width(label_, readout, loads):
     return rw
 
 
+def memory_text():
+    """LumaTRX's memory for people: "785 MB of RAM, 1.9 GB of graphics memory"."""
+    ld = S.load
+    if ld is None or ld.ram_mb is None:
+        return None
+    gb = lambda mb: f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+    return f"{gb(ld.ram_mb)} of RAM" + (f", {gb(ld.vram_mb)} of graphics memory" if ld.vram_mb else "")
+
+
 def draw_readout(app, p, rw, src_icon, label_, readout, loads):
     """The status readout: a recessed LCD window at screen point `p` (its top left), `rw` wide."""
     top, bot = p.y, p.y + sc(27) + 4
@@ -1999,6 +2044,8 @@ def draw_readout(app, p, rw, src_icon, label_, readout, loads):
         own = lambda v: "" if v is None else f"  (LumaTRX {v:.0f}%)"
         lines += [f"{n}: {v:.0f}% of the whole computer{own(S.load.own_cpu if n == 'CPU' else S.load.own_gpu)}"
                   for n, v in loads]
+        if S.load.ram_mb is not None:
+            lines.append(f"Memory: LumaTRX uses {memory_text()}")
         if loads:
             lines.append("The same figures as Task Manager, once a second")
         if lines:
@@ -2114,6 +2161,8 @@ def file_menu(app):
             S.open_save = True
         if item(fa.ICON_FA_SWATCHBOOK, "Looks library...", "Ctrl+B"):
             S.library_open = True
+        if item(fa.ICON_FA_TRASH_ARROW_UP, "Recently deleted looks...", "", True):
+            S.deleted_open = True
         if item(fa.ICON_FA_ERASER, "Clear the effects", "C"):
             app.clear()
         imgui.separator()
@@ -2343,6 +2392,14 @@ def interface_section():
     if imgui.is_item_hovered():
         imgui.set_tooltip("A small box beside each wide slider to type an exact value (Enter to apply)" + chr(10) +
                           "Double-click or Ctrl+click a slider also works either way")
+    label("Memory")
+    sm = segmented("showmem", ("In the tooltip", "In the bar too"), S.show_mem, CYAN)
+    if sm != S.show_mem:
+        S.show_mem = sm
+        save_layout()
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("How much memory LumaTRX uses (RAM, and graphics memory on the card): always in the top\n"
+                          "bar readout's tooltip, or shown in the readout itself - handy when testing a long night")
     label("Automate")
     ab = segmented("autobuttons", ("Right-click only", "Buttons"), S.auto_buttons, CYAN)
     if ab != S.auto_buttons:

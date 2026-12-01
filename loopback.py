@@ -27,13 +27,18 @@ class PROPVARIANT(ctypes.Structure):
                 ("val", c_void_p), ("pad", c_void_p)]
 
 
+# Windows packs these with no padding (mmreg.h, pack(1)): 18 and 40 bytes, SubFormat at byte 24. Without _pack_
+# ctypes pads WAVEFORMATEX to 20, so SubFormat was read 4 bytes late, never matched IEEE float, and float sound
+# (every shared-mode mix) was read as 32-bit integers: "What you hear" came out scrambled (crackle, clicks).
 class WAVEFORMATEX(ctypes.Structure):
+    _pack_ = 1
     _fields_ = [("wFormatTag", wintypes.WORD), ("nChannels", wintypes.WORD), ("nSamplesPerSec", wintypes.DWORD),
                 ("nAvgBytesPerSec", wintypes.DWORD), ("nBlockAlign", wintypes.WORD),
                 ("wBitsPerSample", wintypes.WORD), ("cbSize", wintypes.WORD)]
 
 
 class WAVEFORMATEXTENSIBLE(ctypes.Structure):
+    _pack_ = 1
     _fields_ = [("Format", WAVEFORMATEX), ("Samples", wintypes.WORD), ("dwChannelMask", wintypes.DWORD),
                 ("SubFormat", GUID)]
 

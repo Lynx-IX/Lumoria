@@ -11,11 +11,13 @@ NVENC, AMD AMF, Intel Quick Sync), else Windows' Media Foundation, else the x264
 
 Run as `python recorder.py <pipe>` (or `LumaTRX.exe --record-worker <pipe>`) it is that helper.
 """
+import math
 import os
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from multiprocessing import shared_memory
 from multiprocessing.connection import Client, Listener
 
@@ -28,6 +30,54 @@ FORMATS = [("MP4 (H.264)", ".mp4", "h264", 0.12, "aac"),
 H264 = [("h264_nvenc", "nv12"), ("h264_amf", "nv12"), ("h264_qsv", "nv12"), ("h264_mf", "nv12"),
         ("libx264", "yuv420p")]
 SLOTS = 6   # frames that can wait in shared memory for the helper
+CEILING = 0.89   # recorded sound stays under this (-1 dB): AAC can overshoot a little when it's played back
+
+
+def soft_clip(x, ceiling=CEILING, knee=0.95):
+    """Above knee * ceiling, bend the wave smoothly toward the ceiling instead of cutting it off (a hard cut is
+    what a player does to sound over full volume, and it crackles). Below that, nothing changes."""
+    k = knee * ceiling
+    a = np.abs(x)
+    over = a > k
+    if not over.any():
+        return x
+    y = x.copy()
+    y[over] = np.sign(x[over]) * (k + (ceiling - k) * np.tanh((a[over] - k) / (ceiling - k)))
+    return y
+
+
+class Limiter:
+    """Keeps a recording's sound under the ceiling, like the limiter Windows puts on what you hear (and on a mixing
+    desk): when a block would go over, its gain comes down - quickly, over the first couple of ms - and comes back
+    up slowly once the sound is quieter. Sound that never goes over is left exactly as it is. "What you hear"
+    taps Windows' mix before Windows' own limiter, so loud music arrives well over full volume (peaks of 1.4+);
+    recorded as it is, every one of those peaks is cut off on playback: the clicks and crackle."""
+
+    def __init__(self, rate, ceiling=CEILING, release=0.25, attack=0.002):
+        self.ceiling, self.gain = ceiling, 1.0
+        self.rel = math.exp(-1.0 / (release * rate))   # how much of the gap to full gain is left after a sample
+        self.att = max(1, int(attack * rate))
+
+    def process(self, x):
+        """frames x channels (float32) -> the same, limited."""
+        n = x.shape[0]
+        if n == 0:
+            return x
+        peak = float(np.abs(x).max())
+        need = min(1.0, self.ceiling / peak) if peak > 0 else 1.0
+        g0 = self.gain
+        if need < g0:   # coming down: quickly from where it was, then held for the block
+            ramp = np.full(n, need, np.float32)
+            k = min(self.att, n)
+            ramp[:k] = np.linspace(g0, need, k + 1, dtype=np.float32)[1:]
+        else:           # going back up: slowly (only as far as this block allows)
+            ramp = (need - (need - g0) * self.rel ** np.arange(1, n + 1)).astype(np.float32)
+        self.gain = float(ramp[-1])
+        if self.gain > 0.9995:   # back to full: from here on it's untouched again
+            self.gain = 1.0
+        if g0 >= 1.0 and need >= 1.0:   # never touched: pass it through as it is
+            return x
+        return soft_clip(x * ramp[:, None], self.ceiling)
 
 
 class Recorder:
@@ -42,6 +92,10 @@ class Recorder:
         self._send_lock, self._state = threading.Lock(), "idle"   # idle / starting / recording / stopping
         self._launch_lock, self._t0_wall, self._length = threading.Lock(), 0.0, 0.0
         self._done = threading.Event()
+        # sound is handed over on a thread of its own: the audio thread only drops each block in this queue, so it
+        # never waits for the helper (busy encoding a frame) - waiting there made Windows lose sound
+        self._aq, self._aq_lock, self._aq_wake = deque(), threading.Lock(), threading.Event()
+        threading.Thread(target=self._audio_sender, daemon=True).start()
         threading.Thread(target=self._launch, daemon=True).start()   # warm up in the background
 
     @property
@@ -103,6 +157,7 @@ class Recorder:
         self.path = os.path.join(folder, time.strftime("LumaTRX %Y-%m-%d %H-%M-%S") + FORMATS[fmt][1])
         self.fps, self.error, self.ready, self.sound = fps, None, False, bool(sound)
         self.t0, self.dropped, self._state = None, 0, "starting"
+        self._aq.clear()
         w, h = size
         self._frame_bytes = w * h * 3
         self._shm = shared_memory.SharedMemory(create=True, size=self._frame_bytes * SLOTS)
@@ -136,10 +191,29 @@ class Recorder:
             pass
 
     def push_sound(self, samples):
-        """A block of sound from the audio input (frames x channels, float32), called from its thread."""
+        """A block of sound from the audio input (frames x channels, float32), called from its thread: queued,
+        and sent on by _audio_sender, so the audio thread never waits."""
         if self.ready and self.sound and self.t0 is not None:
+            self._aq.append(np.asarray(samples, np.float32))
+            self._aq_wake.set()
+
+    def _audio_sender(self):
+        while True:
+            self._aq_wake.wait()
+            self._aq_wake.clear()
+            self._send_sound()
+
+    def _send_sound(self):
+        """Everything queued so far, as one message, in order (the lock keeps a flush from stop() in line)."""
+        with self._aq_lock:
+            blocks = []
+            while self._aq:
+                blocks.append(self._aq.popleft())
+            if not blocks or not self._conn:
+                return
+            data = blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
             try:
-                self._send(("a", samples.astype(np.float32).tobytes(), samples.shape[1]))
+                self._send(("a", np.ascontiguousarray(data, np.float32).tobytes(), data.shape[1]))
             except OSError:
                 pass
 
@@ -161,6 +235,7 @@ class Recorder:
         self._length = self.seconds()
         was_ready, self.ready, self._state = self.ready, False, "stopping"
         if was_ready and self._conn:
+            self._send_sound()   # the last of the sound goes in before the file is closed
             try:
                 self._send(("stop",))
                 self._done.wait(15)
@@ -261,6 +336,7 @@ def worker_main(address):
             continue
         conn.send(("ready", vcodec))
         written, samples, error, rgb = 0, 0, None, None
+        limiter = Limiter(audio.rate) if audio else None
         frame_bytes = w * h * 3
         try:
             while True:
@@ -268,7 +344,7 @@ def worker_main(address):
                 if msg[0] == "stop":
                     break
                 if msg[0] == "a":
-                    data = np.frombuffer(msg[1], np.float32).reshape(-1, msg[2])
+                    data = limiter.process(np.frombuffer(msg[1], np.float32).reshape(-1, msg[2]))
                     frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(data.reshape(1, -1)), format="flt",
                                                        layout=layout)
                     frame.sample_rate, frame.pts = audio.rate, samples

@@ -32,6 +32,8 @@ WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 CloseApplications=yes
+; LumaTRX looks and projects open in LumaTRX when double-clicked (see [Registry])
+ChangesAssociations=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -54,6 +56,25 @@ Name: "{autoprograms}\LumaTRX"; Filename: "{app}\LumaTRX.exe"; Comment: "LumaTRX
 Name: "{autodesktop}\LumaTRX"; Filename: "{app}\LumaTRX.exe"; Tasks: desktopicon; AppUserModelID: "LumaTRX.VisualFXEngine"
 ; for testers: runs a few seconds with the AI mask and Spout on, then opens a short report to send back
 Name: "{autoprograms}\LumaTRX Self-Test"; Filename: "{app}\LumaTRX.exe"; Parameters: "--selftest --report"; Comment: "Check LumaTRX works on this PC and make a report"
+
+[Registry]
+; double-click a look, playlist or project file: it opens in LumaTRX (a running LumaTRX takes it, see opener.py).
+; HKA = this user's or all users' classes, whichever the install is for; removed again on uninstall.
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Look"; ValueType: string; ValueName: ""; ValueData: "LumaTRX look"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Look\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\LumaTRX.exe,0"
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Look\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\LumaTRX.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Playlist"; ValueType: string; ValueName: ""; ValueData: "LumaTRX playlist"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Playlist\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\LumaTRX.exe,0"
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Playlist\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\LumaTRX.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Project"; ValueType: string; ValueName: ""; ValueData: "LumaTRX project"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\LumaTRX.exe,0"
+Root: HKA; Subkey: "Software\Classes\LumaTRX.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\LumaTRX.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.lumatrx-look"; ValueType: string; ValueName: ""; ValueData: "LumaTRX.Look"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.lumatrx-playlist"; ValueType: string; ValueName: ""; ValueData: "LumaTRX.Playlist"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.lumatrx-project"; ValueType: string; ValueName: ""; ValueData: "LumaTRX.Project"; Flags: uninsdeletevalue
+; files from before the rename (Lumoria) open too
+Root: HKA; Subkey: "Software\Classes\.lumoria-look"; ValueType: string; ValueName: ""; ValueData: "LumaTRX.Look"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.lumoria-playlist"; ValueType: string; ValueName: ""; ValueData: "LumaTRX.Playlist"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\LumaTRX.exe"; Description: "{cm:LaunchProgram,LumaTRX}"; Flags: nowait postinstall skipifsilent

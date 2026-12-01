@@ -130,6 +130,32 @@ def make_folder(root, name):
     return path
 
 
+def rename_folder(root, old, new):
+    """Rename a library folder; its new name. ValueError if that name is taken."""
+    name = safe_name(new, "New folder")
+    if name == old:
+        return old
+    dst = os.path.join(root, name)
+    if os.path.exists(dst) and os.path.normcase(dst) != os.path.normcase(os.path.join(root, old)):
+        raise ValueError(f"there's already a folder called '{name}'")
+    os.rename(os.path.join(root, old), dst)
+    return name
+
+
+def remove_folder(root, name):
+    """Remove a library folder: its looks go back to the Looks folder itself (numbered if a name is taken), so
+    nothing is lost. Returns how many looks moved."""
+    folder = os.path.join(root, name)
+    looks = library_looks(folder)
+    for _n, path in looks:
+        move_look(path, root, "")
+    try:
+        os.rmdir(folder)
+    except OSError:
+        pass   # something else is in it (not a look): leave the folder, it shows again
+    return len(looks)
+
+
 def _rewrite_look(src, dst, name):
     """Copy a look file to dst with its name set to name."""
     with open(src, encoding="utf8") as fh:
@@ -171,6 +197,35 @@ def move_look(path, root, folder):
     _rewrite_look(path, dst, name_of(dst))
     os.remove(path)
     return dst
+
+
+def import_to_library(src, root, folder=""):
+    """Copy the look(s) in a look or playlist file (from anywhere, e.g. dragged in from Explorer) into the library
+    folder ("" = not in a folder). A name that's taken gets a number: nothing is overwritten. Returns the names."""
+    with open(src, encoding="utf8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("not a LumaTRX look or playlist file")
+    kind = data.get("lumatrx", data.get("lumoria"))
+    if kind == "look":
+        looks = [data]
+    elif kind in ("playlist", "project"):
+        looks = [x for x in data.get("looks", []) if isinstance(x, dict)] if isinstance(data.get("looks"), list) else []
+    else:
+        raise ValueError("not a LumaTRX look or playlist file")
+    dest = os.path.join(root, folder) if folder else root
+    os.makedirs(dest, exist_ok=True)
+    names = []
+    for pkg in looks:
+        if not isinstance(pkg.get("look"), dict):
+            continue
+        dst = free_path(dest, pkg.get("name") or name_of(src), LOOK_EXT)
+        out = {k: v for k, v in pkg.items() if k not in ("lumatrx", "lumoria", "version", "deleted")}
+        out["name"] = name_of(dst)
+        with open(dst, "w", encoding="utf8") as fh:
+            json.dump(dict(lumatrx="look", version=1, **out), fh)
+        names.append(name_of(dst))
+    return names
 
 
 def bury_look(path, deleted_dir, stamp):

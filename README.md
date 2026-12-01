@@ -278,7 +278,7 @@ The same wave button (lit cyan while it moves) offers, besides Audio:
   beat, with a size and speed. Moving the Centre by hand moves the point it floats round.
 
 ## Tempo
-One beat clock drives beat effects, auto-play and look timing (Settings > Tempo; live in the playlist bar).
+One beat clock drives beat effects, auto-play and look timing (the Tempo fold in the Audio card; live in the playlist bar).
 Source: **Audio** locks to the music's own tempo and beat. It needs a few seconds to settle, then keeps steady time
 through quiet parts. If the beat feels twice too fast or too slow (drum & bass, trap), set *Feel* to Half time or
 Double. **Tap** (`T`, the TAP button or a MIDI pad),

@@ -87,6 +87,24 @@ class LibraryOrganise(unittest.TestCase):
         r = PJ.move_look(q, self.root, "")
         self.assertEqual(name_inside(r), "Neon (2)")
 
+    def test_rename_folder(self):
+        PJ.make_folder(self.root, "Gig")
+        write_look(os.path.join(self.root, "Gig"), "Neon")
+        self.assertEqual(PJ.rename_folder(self.root, "Gig", "Saturday gig"), "Saturday gig")
+        self.assertEqual([(n, f) for n, _p, f in PJ.all_library_looks(self.root)], [("Neon", "Saturday gig")])
+        PJ.make_folder(self.root, "Ambient")
+        with self.assertRaises(ValueError):
+            PJ.rename_folder(self.root, "Ambient", "Saturday gig")
+
+    def test_remove_folder_keeps_its_looks(self):
+        write_look(self.root, "Neon")
+        PJ.make_folder(self.root, "Gig")
+        write_look(os.path.join(self.root, "Gig"), "Neon")
+        write_look(os.path.join(self.root, "Gig"), "Fog")
+        self.assertEqual(PJ.remove_folder(self.root, "Gig"), 2)
+        self.assertEqual(PJ.library_folders(self.root), [])
+        self.assertEqual([n for n, _p in PJ.library_looks(self.root)], ["Fog", "Neon", "Neon (2)"])
+
     def test_bury_moves_to_recently_deleted(self):
         p = write_look(self.root, "Neon")
         dead = os.path.join(self.tmp.name, "deleted")
@@ -107,6 +125,41 @@ class LibraryOrganise(unittest.TestCase):
             q = L.App.delete_library_look(a, p)
             listed = L.App.deleted_looks(a)
         self.assertEqual([(x[0], x[1]) for x in listed], [(q, "Neon")])
+
+
+class AddToLibrary(unittest.TestCase):
+    """A playlist look put into the library: new, into a folder, or updated where it already is."""
+    def setUp(self):
+        import app as L
+        self.L = L
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "Looks")
+        self.patch = mock.patch.object(L, "LIBRARY_DIR", self.root)
+        self.patch.start()
+        self.a = mock.Mock()
+        self.a.look_package = lambda n: dict(name=n, look={"effects": []}, meta={})
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def add(self, name, folder=None):
+        return self.L.App.add_to_library(self.a, name, folder)
+
+    def test_new_look_lands_at_the_top(self):
+        p = self.add("Neon")
+        self.assertEqual(os.path.dirname(p), self.root)
+        self.assertTrue(self.L.App.in_library(self.a, "neon"))
+
+    def test_into_a_folder(self):
+        p = self.add("Neon", "Gig")
+        self.assertEqual(os.path.dirname(p), os.path.join(self.root, "Gig"))
+
+    def test_update_stays_in_its_folder(self):
+        self.add("Neon", "Gig")
+        p = self.add("Neon")   # a later Save look of the same name
+        self.assertEqual(os.path.dirname(p), os.path.join(self.root, "Gig"))
+        self.assertEqual([n for n, _p, _f in PJ.all_library_looks(self.root)], ["Neon"])   # no second copy
 
 
 if __name__ == "__main__":

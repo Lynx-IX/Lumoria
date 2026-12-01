@@ -216,6 +216,13 @@ class _State:
     feedback_shot_on = True        # send the screenshot with it (it may show people from a camera)
     library_query = ""
     library_thumbs = {}            # library look path -> (texture, file time)
+    lib_folder = None              # the folder shown: None = all looks, "" = not in a folder, else its name
+    lib_drag = []                  # paths of the looks drawn this frame (a drag carries an index into it)
+    lib_edit = None                # ("look", path) / ("folder", name) / ("new", None) being named
+    lib_edit_text = ""
+    lib_open_edit = False          # open the naming popup next frame (asked for from inside a menu)
+    lib_rect = None                # the library window on screen (min, max) while open: files dropped there go in
+    lib_rows = {}                  # folder key -> (min, max) of its row in the folder list
     title = None                   # the main window's title as last set
     open_lib, lib_target = False, None   # open the effect library; add into this group (None = top)
     show_mask = False              # small view of the refined AI mask over the preview
@@ -223,6 +230,7 @@ class _State:
     panels = {}                    # Custom: panel key -> [x, y, w, h] as fractions of the area under the top bar
     pdrag = None                   # Custom: the panel move / resize in progress
     panels_shut = []               # Custom: the panels folded down to their title strip
+    side_folded = {}               # ...of those, the columns folded sideways: key -> "left" / "right" (shut_rects)
     settings_open = False          # the Settings drop-down (under its top-bar button)
     settings_focus = False
     settings_page = None           # the Settings section open in the panel beside its menu (None: all folded)
@@ -992,15 +1000,32 @@ def panel_drag_update(rects, W, H):
     return out
 
 
-def shut_rects(full, H):
+def shut_rects(full, W, H):
     """The panels as shown: a folded panel is just its title strip (at the bottom of its spot when it sits on the
-    window's bottom edge, else at the top), and the panels flush against the freed side grow into the room."""
+    window's bottom edge, else at the top), and the panels flush against the freed side grow into the room.
+    A column (taller than wide) folds sideways instead: an upright strip at its outer side (the right when it sits
+    on the window's right edge, else the left), and the panels beside it grow sideways."""
     rects = {k: list(r) for k, r in full.items()}
     hh = sc(PANEL_HEAD) + 2
+    S.side_folded = {}
     for key in S.panels_shut:
         if key not in rects:
             continue
         r = full[key]
+        if r[3] > r[2] * 1.2:   # a column: fold sideways
+            right = r[0] + r[2] >= W - 3
+            S.side_folded[key] = "right" if right else "left"
+            rects[key] = [r[0] + r[2] - hh, r[1], hh, r[3]] if right else [r[0], r[1], hh, r[3]]
+            for k, o in full.items():   # beside it, and no taller than it: they take the room
+                if k == key or k in S.panels_shut or o[1] < r[1] - 3 or o[1] + o[3] > r[1] + r[3] + 3:
+                    continue
+                if right and abs(o[0] + o[2] + GAP - r[0]) <= 3:
+                    rects[k][2] = r[0] + r[2] - hh - GAP - rects[k][0]
+                elif not right and abs(o[0] - (r[0] + r[2] + GAP)) <= 3:
+                    edge = rects[k][0] + rects[k][2]
+                    rects[k][0] = r[0] + hh + GAP
+                    rects[k][2] = edge - rects[k][0]
+            continue
         down = r[1] + r[3] >= H - 3
         if down:
             rects[key] = [r[0], r[1] + r[3] - hh, r[2], hh]
@@ -1026,6 +1051,53 @@ def toggle_shut(key):
     save_layout()
 
 
+def side_strip(key, title, icon, x0, y0, x1, y1, busy, rects):
+    """A column folded sideways: an upright strip with the unfold arrow at the top, then the panel's icon and its
+    name written downwards. The arrow (or a double-click) opens it; dragging the strip moves the panel."""
+    dl = imgui.get_window_draw_list()
+    dl.add_rect_filled(V(x0 + 1, y0 + 1), V(x1 - 1, y1 - 1), u32(PANEL), 4)
+    dl.add_rect(V(x0, y0), V(x1, y1), u32(CYAN if busy else BORDER), 4, thickness=2 if busy else 1)
+    dl.add_line(V(x0 + 1, y0 + 4), V(x0 + 1, y1 - 4), u32(EDGE_HI), 1)
+    cx = (x0 + x1) / 2
+    imgui.set_cursor_screen_pos(V(x0 + 2, y0 + 3))
+    imgui.invisible_button("##fold", V(max(1, x1 - x0 - 4), sc(22)))
+    hot = imgui.is_item_hovered()
+    if imgui.is_item_clicked(0):
+        toggle_shut(key)
+    if hot:
+        imgui.set_tooltip(f"Show the {title} panel")
+    arrow = fa.ICON_FA_CHEVRON_LEFT if S.side_folded[key] == "right" else fa.ICON_FA_CHEVRON_RIGHT
+    imgui.push_font(S.bold, 10)
+    aw = imgui.calc_text_size(arrow)
+    dl.add_text(V(cx - aw.x / 2, y0 + sc(8)), u32(TEXT if hot else DIM), arrow)
+    imgui.pop_font()
+    imgui.push_font(S.bold, 12.5)
+    y = y0 + sc(34)
+    for ch in [icon, ""] + list(title.upper()):   # the name, one letter under the other
+        if ch:
+            cw = imgui.calc_text_size(ch)
+            dl.add_text(V(cx - cw.x / 2, y), u32(TEXT if busy else DIM), ch)
+        y += imgui.get_text_line_height() * (0.5 if not ch else 1.0)
+        if y > y1 - sc(20):
+            break
+    imgui.pop_font()
+    # the rest of the strip is the handle: drag to move, double-click to open
+    imgui.set_cursor_screen_pos(V(x0 + 2, y0 + sc(26)))
+    imgui.invisible_button("##move", V(max(1, x1 - x0 - 4), max(1, y1 - y0 - sc(28))))
+    if imgui.is_item_hovered() or imgui.is_item_active():
+        imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
+    if imgui.is_item_activated():
+        io = imgui.get_io()
+        S.pdrag = dict(key=key, sides=None, seams={}, m0=(io.mouse_pos.x, io.mouse_pos.y),
+                       r0={k: list(v) for k, v in rects.items()})
+    if imgui.is_item_hovered() and imgui.is_mouse_double_clicked(0):
+        S.pdrag = None
+        toggle_shut(key)
+    if imgui.is_item_hovered(imgui.HoveredFlags_.delay_normal) and not S.pdrag:
+        imgui.set_tooltip(f"{title} (folded): click the arrow or double-click to open it; drag to move it")
+    return V(x0, y0), V(x1, y1)
+
+
 def panel_frame(key, title, icon, r, ox, oy, rects):
     """A panel's border, its title strip (drag it to move the panel; the arrow or a double-click folds it) and the
     grab bands along its edges (drag to resize). Starts S.pdrag when one is pressed."""
@@ -1034,6 +1106,8 @@ def panel_frame(key, title, icon, r, ox, oy, rects):
     hh, e = sc(PANEL_HEAD), PANEL_EDGE
     busy = S.pdrag is not None and S.pdrag["key"] == key
     shut = key in S.panels_shut
+    if key in getattr(S, "side_folded", {}):
+        return side_strip(key, title, icon, x0, y0, x1, y1, busy, rects)
     # title strip
     dl.add_rect_filled_multi_color(V(x0 + 1, y0 + 1), V(x1 - 1, y0 + hh), u32(TOPBAR_TOP), u32(TOPBAR_TOP),
                                    u32(PANEL), u32(PANEL))
@@ -1049,7 +1123,9 @@ def panel_frame(key, title, icon, r, ox, oy, rects):
     if imgui.is_item_clicked(0):
         toggle_shut(key)
     if hot:
-        imgui.set_tooltip(f"Show the {title} panel" if shut else f"Fold the {title} panel down to its title")
+        imgui.set_tooltip(f"Show the {title} panel" if shut else
+                          f"Fold the {title} panel to the side" if r[3] > r[2] * 1.2 else
+                          f"Fold the {title} panel down to its title")
     imgui.push_font(S.bold, 10)
     aw = imgui.calc_text_size(arrow)
     dl.add_text(V(ax + (sc(12) - aw.x) / 2, y0 + (hh - aw.y) / 2 + 1), u32(TEXT if hot else DIM), arrow)
@@ -1138,7 +1214,7 @@ def custom_layout(app, W, H, tb):
     vp = imgui.get_main_viewport()
     ox, oy, ah = vp.pos.x, vp.pos.y + tb, H - tb
     full = panel_rects(W, ah)
-    rects = shut_rects(full, ah)
+    rects = shut_rects(full, W, ah)
     shown = {k: list(r) for k, r in rects.items()}
     guides = []
     if S.pdrag:
@@ -1590,59 +1666,119 @@ def library_thumb(app, path):
 def library_window(app):
     """The Looks library: every look you've saved (Documents\\LumaTRX\\Looks). Click one to add it to this
     project's playlist - the project gets its own copy, so changing a look later never changes a prepared gig."""
+    S.lib_rect, S.lib_rows = None, {}
     if not S.library_open:
         return
     A = app_module()
+    root = A.LIBRARY_DIR
     vp = imgui.get_main_viewport()
-    imgui.set_next_window_size(V(min(sc(760), vp.size.x - 40), min(sc(560), vp.size.y - 80)), imgui.Cond_.first_use_ever)
+    imgui.set_next_window_size(V(min(sc(900), vp.size.x - 40), min(sc(600), vp.size.y - 80)), imgui.Cond_.first_use_ever)
     imgui.set_next_window_pos(V(vp.pos.x + vp.size.x / 2, vp.pos.y + vp.size.y / 2), imgui.Cond_.first_use_ever,
                               V(0.5, 0.5))
     opened, S.library_open = imgui.begin(f"{fa.ICON_FA_SWATCHBOOK}  Looks library###library", True)
     if not opened:
         imgui.end()
         return
-    imgui.text_colored(DIM, f"Every look you save lands here. Click one to add it to the playlist of "
-                            f"\"{app.project_name()}\".")
+    wp, ws = imgui.get_window_pos(), imgui.get_window_size()
+    S.lib_rect = ((wp.x, wp.y), (wp.x + ws.x, wp.y + ws.y))
+    imgui.text_colored(DIM, f"Click a look to add it to the playlist of \"{app.project_name()}\". Drag looks onto a "
+                            f"folder to sort them; right-click a look or a folder for more.\n"
+                            f"To put looks in: drag a playlist tile, or look files from Explorer, onto this window "
+                            f"(or onto a folder), or a tile's menu > Add to the Looks library.")
     imgui.set_next_item_width(sc(260))
     _, S.library_query = imgui.input_text_with_hint("##libq", f"{fa.ICON_FA_MAGNIFYING_GLASS}  Search looks",
                                                     S.library_query)
     imgui.same_line(0, 8)
-    if neon_button(f"{fa.ICON_FA_FOLDER_OPEN}  Show in folder##lib", DIM, V(0, 0)):
-        os.makedirs(A.LIBRARY_DIR, exist_ok=True)
-        os.startfile(A.LIBRARY_DIR)
+    have = {n.lower() for n, _p, _f in PJ.all_library_looks(root)}
+    missing = [n for n in app.playlist if PJ.safe_name(n).lower() not in have]
+    if neon_button(f"{fa.ICON_FA_PLUS}  Add the playlist's looks ({len(missing)})##libaddall", CYAN, V(0, 0),
+                   active=False, tip="Put every look of this playlist that isn't in the library yet into it"
+                                     + (f" (into '{S.lib_folder}')" if S.lib_folder else "")) and missing:
+        lib_add(app, missing, S.lib_folder or None)
+    imgui.same_line(0, 8)
+    if neon_button(f"{fa.ICON_FA_FOLDER_OPEN}  Show in Explorer##lib", DIM, V(0, 0)):
+        os.makedirs(root, exist_ok=True)
+        os.startfile(os.path.join(root, S.lib_folder) if S.lib_folder else root)
     imgui.separator()
+
+    everything = PJ.all_library_looks(root)
+    folders = PJ.library_folders(root)
+    there = {p for _n, p, _f in everything}
+    for gone in [p for p in S.library_thumbs if p not in there]:   # renamed, moved or deleted: free its picture
+        tex, _t = S.library_thumbs.pop(gone)
+        if tex:
+            tex.release()
+    if S.lib_folder and S.lib_folder not in folders:   # renamed or removed in Explorer
+        S.lib_folder = None
+    counts = {}
+    for _n, _p, f in everything:
+        counts[f] = counts.get(f, 0) + 1
+
+    # folders, down the left side
+    imgui.begin_child("##libside", V(sc(190), 0))
+    library_folder_row(app, root, None, f"{fa.ICON_FA_LAYER_GROUP}  All looks", len(everything))
+    library_folder_row(app, root, "", f"{fa.ICON_FA_INBOX}  Not in a folder", counts.get("", 0))
+    if folders:
+        imgui.separator()
+    for f in folders:
+        library_folder_row(app, root, f, f"{fa.ICON_FA_FOLDER}  {f}", counts.get(f, 0))
+    imgui.spacing()
+    if neon_button(f"{fa.ICON_FA_FOLDER_PLUS}  New folder##libnew", VIOLET, V(imgui.get_content_region_avail().x, 0),
+                   tip="A folder for a gig, a style, a client... Drag looks onto it to sort them.\n"
+                       "Folders are real folders in Documents\\LumaTRX\\Looks."):
+        lib_edit(("new", None), "New folder")
+    imgui.end_child()
+    imgui.same_line(0, 10)
+
+    # the looks in that folder
+    imgui.begin_child("##libgrid", V(0, 0))
     q = S.library_query.strip().lower()
-    looks = [(n, path) for n, path in PJ.library_looks(A.LIBRARY_DIR) if not q or q in n.lower()]
+    looks = [(n, p, f) for n, p, f in everything if (S.lib_folder is None or f == S.lib_folder)
+             and (not q or q in n.lower())]
     if not looks:
         imgui.spacing()
-        imgui.text_colored(DIM, "No looks yet: Save look (Ctrl+L) puts the effects on screen here."
-                           if not q else "No look matches.")
+        imgui.text_colored(DIM, "No look matches." if q else
+                           "No looks yet: Save look (Ctrl+L) puts the effects on screen here." if not everything else
+                           "This folder is empty: drag looks onto its name on the left,\n"
+                           "or right-click a look > Move to.")
     tw = sc(170)
     th = tw * 9 / 16
     per_row = max(1, int((imgui.get_content_region_avail().x + 8) // (tw + 8)))
     in_playlist = set(app.playlist)
-    for k, (name, path) in enumerate(looks):
+    drag = []
+    for k, (name, path, folder) in enumerate(looks):
         if k % per_row:
             imgui.same_line(0, 8)
+        drag.append(path)
+        imgui.push_id(f"lt{k}")
         imgui.begin_group()
         tex = library_thumb(app, path)
         pos = imgui.get_cursor_screen_pos()
-        clicked = imgui.invisible_button(f"##lt{path}", V(tw, th))
+        clicked = imgui.invisible_button("##tile", V(tw, th))
+        hover = imgui.is_item_hovered()
+        if imgui.begin_drag_drop_source():
+            imgui.set_drag_drop_payload_py_id("LIBLOOK", k)
+            imgui.text(f"{fa.ICON_FA_FOLDER}  Move \"{name}\" to a folder...")
+            imgui.end_drag_drop_source()
+        library_look_menu(app, root, name, path, folder, folders)
         dl = imgui.get_window_draw_list()
         if tex:
             dl.add_image(imgui.ImTextureRef(tex.glo), pos, V(pos.x + tw, pos.y + th))
         else:
             dl.add_rect_filled(pos, V(pos.x + tw, pos.y + th), u32(PANEL))
-        hover = imgui.is_item_hovered()
         dl.add_rect(pos, V(pos.x + tw, pos.y + th), u32(CYAN if hover else BORDER), rounding=4, thickness=2 if hover else 1)
-        if hover:
+        if hover and not imgui.is_mouse_dragging(0):
             imgui.set_tooltip(f"Add \"{name}\" to this project's playlist" +
-                              ("\n(it's already there: this adds another copy)" if name in in_playlist else ""))
+                              ("\n(it's already there: this adds another copy)" if name in in_playlist else "") +
+                              "\nRight-click: rename, duplicate, move, delete")
         imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + tw)
         imgui.text_colored(TEXT if name not in in_playlist else DIM,
                            name + (f"  {fa.ICON_FA_CHECK}" if name in in_playlist else ""))
+        if folder and S.lib_folder is None:
+            imgui.text_colored(DIM, f"{fa.ICON_FA_FOLDER} {folder}")
         imgui.pop_text_wrap_pos()
         imgui.end_group()
+        imgui.pop_id()
         if clicked:
             try:
                 added = app.import_looks(path)
@@ -1650,7 +1786,166 @@ def library_window(app):
                 app.flash(f"Added '{added[0]}' to the playlist" if added else f"Couldn't add '{name}'", 3)
             except (OSError, ValueError) as e:
                 app.flash(f"Couldn't add '{name}': {e}", 5)
+    S.lib_drag = drag   # (the folder list, drawn first, reads last frame's: a drop always lands a frame later)
+    imgui.end_child()
+    if imgui.begin_drag_drop_target():   # a playlist tile dropped on the looks: into the folder shown
+        library_take_playlist_drop(app, S.lib_folder)
+        imgui.end_drag_drop_target()
+    library_name_popup(app, root)
     imgui.end()
+
+
+def library_drop_folder(x, y):
+    """Files dragged in from Explorer and dropped at (x, y): None if not on the Looks library window (they go to
+    the playlist), else the library folder they go into - the folder row under them, or the folder shown."""
+    inside = lambda r: r and r[0][0] <= x <= r[1][0] and r[0][1] <= y <= r[1][1]
+    if not inside(S.lib_rect):
+        return None
+    for key, r in S.lib_rows.items():
+        if inside(r):
+            return key or ""   # ("All looks" row: not in a folder)
+    return S.lib_folder or ""
+
+
+def lib_add(app, names, folder=None):
+    """Put playlist looks into the library (folder None: where they already are, else not in a folder)."""
+    done = [n for n in names if app.add_to_library(n, folder)]
+    where = f" (in '{folder}')" if folder else ""
+    if len(done) == 1:
+        app.flash(f"'{done[0]}' is in the Looks library{where}", 3)
+    elif done:
+        app.flash(f"Put {len(done)} looks into the Looks library{where}", 3)
+    elif names:
+        app.flash("Couldn't put that into the library (has the look been saved?)", 5)
+
+
+def library_take_playlist_drop(app, folder):
+    """Inside a drop target: a playlist tile dropped here goes into the library (into folder)."""
+    payload = imgui.accept_drag_drop_payload_py_id("LOOK")
+    if payload is not None and 0 <= payload.data_id < len(app.playlist):
+        lib_add(app, [app.playlist[payload.data_id]], folder)
+
+
+def lib_edit(what, text):
+    """Ask for a name next frame: ("look", path) rename, ("folder", name) rename, ("new", None) new folder."""
+    S.lib_edit, S.lib_edit_text, S.lib_open_edit = what, text, True
+
+
+def library_folder_row(app, root, key, text, count):
+    """One row of the library's folder list: click to show it, drop a look on it to move the look there."""
+    if imgui.selectable(f"{text}  ({count})##lf{key}", S.lib_folder == key)[0]:
+        S.lib_folder = key
+    mn, mx = imgui.get_item_rect_min(), imgui.get_item_rect_max()
+    S.lib_rows[key] = ((mn.x, mn.y), (mx.x, mx.y))
+    if imgui.begin_drag_drop_target():
+        payload = imgui.accept_drag_drop_payload_py_id("LIBLOOK") if key is not None else None
+        if payload is not None and 0 <= payload.data_id < len(S.lib_drag):
+            path = S.lib_drag[payload.data_id]
+            try:
+                PJ.move_look(path, root, key)
+                app.flash(f"Moved '{PJ.name_of(path)}' to " + (f"'{key}'" if key else "Not in a folder"), 3)
+            except (OSError, ValueError) as e:
+                app.flash(f"Couldn't move it: {e}", 5)
+        library_take_playlist_drop(app, key)
+        imgui.end_drag_drop_target()
+    if key and imgui.begin_popup_context_item(f"lfm{key}"):
+        bold(key, 15)
+        imgui.separator()
+        if imgui.selectable(f"{fa.ICON_FA_PEN}   Rename folder...", False)[0]:
+            lib_edit(("folder", key), key)
+        if imgui.selectable(f"{fa.ICON_FA_FOLDER_MINUS}   Remove folder (its looks stay in the library)", False)[0]:
+            try:
+                n = PJ.remove_folder(root, key)
+                if S.lib_folder == key:
+                    S.lib_folder = None
+                app.flash(f"Removed the folder '{key}'" + (f": its {n} look{'s' if n != 1 else ''} are now "
+                                                           f"under Not in a folder" if n else ""), 4)
+            except OSError as e:
+                app.flash(f"Couldn't remove it: {e}", 5)
+        imgui.end_popup()
+
+
+def library_look_menu(app, root, name, path, folder, folders):
+    """Right-click menu on a library look (call right after its tile)."""
+    if not imgui.begin_popup_context_item("ltmenu"):
+        return
+    bold(name, 15)
+    imgui.separator()
+    if imgui.selectable(f"{fa.ICON_FA_PLUS}   Add to the playlist", False)[0]:
+        try:
+            added = app.import_looks(path)
+            app.check_project()
+            app.flash(f"Added '{added[0]}' to the playlist" if added else f"Couldn't add '{name}'", 3)
+        except (OSError, ValueError) as e:
+            app.flash(f"Couldn't add '{name}': {e}", 5)
+    if imgui.selectable(f"{fa.ICON_FA_PEN}   Rename...", False)[0]:
+        lib_edit(("look", path), name)
+    if imgui.selectable(f"{fa.ICON_FA_COPY}   Duplicate", False)[0]:
+        try:
+            app.flash(f"Made '{PJ.name_of(PJ.duplicate_look(path))}'", 3)
+        except (OSError, ValueError) as e:
+            app.flash(f"Couldn't duplicate it: {e}", 5)
+    if imgui.begin_menu(f"{fa.ICON_FA_FOLDER}   Move to"):
+        for key, text in [("", "Not in a folder")] + [(f, f) for f in folders]:
+            if key != folder and imgui.menu_item(text, "", False)[0]:
+                try:
+                    PJ.move_look(path, root, key)
+                    app.flash(f"Moved '{name}' to " + (f"'{key}'" if key else "Not in a folder"), 3)
+                except (OSError, ValueError) as e:
+                    app.flash(f"Couldn't move it: {e}", 5)
+        imgui.separator()
+        if imgui.menu_item(f"{fa.ICON_FA_FOLDER_PLUS}  New folder...", "", False)[0]:
+            lib_edit(("new", None), "New folder")
+        imgui.end_menu()
+    if imgui.selectable(f"{fa.ICON_FA_FOLDER_OPEN}   Show in Explorer", False)[0]:
+        os.startfile(os.path.dirname(path))
+    imgui.separator()
+    if imgui.selectable(f"{fa.ICON_FA_TRASH}   Delete (to Recently deleted)", False)[0]:
+        app.delete_library_look(path)
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("Takes it out of the library. File > Recently deleted looks... brings it back.\n"
+                          "Projects that use it keep their own copy.")
+    imgui.end_popup()
+
+
+def library_name_popup(app, root):
+    """The small naming box for renaming a look or a folder, or making a new folder."""
+    if S.lib_open_edit:
+        S.lib_open_edit = False
+        imgui.open_popup("libname")
+    if not imgui.begin_popup("libname"):
+        return
+    kind, target = S.lib_edit or (None, None)
+    bold({"look": "Rename look", "folder": "Rename folder", "new": "New folder"}.get(kind, ""), 15)
+    if imgui.is_window_appearing():
+        imgui.set_keyboard_focus_here()
+    imgui.set_next_item_width(sc(280))
+    entered, S.lib_edit_text = imgui.input_text("##libname", S.lib_edit_text,
+                                                imgui.InputTextFlags_.enter_returns_true)
+    ok = neon_button("OK##libok", CYAN, V(sc(90), 0))
+    imgui.same_line(0, 8)
+    cancel = neon_button("Cancel##libcancel", DIM, V(sc(90), 0)) or imgui.is_key_pressed(imgui.Key.escape)
+    text = S.lib_edit_text.strip()
+    if (ok or entered) and text:
+        try:
+            if kind == "look":
+                app.flash(f"Renamed it to '{PJ.name_of(PJ.rename_look(target, text))}'", 3)
+            elif kind == "folder":
+                new = PJ.rename_folder(root, target, text)
+                if S.lib_folder == target:
+                    S.lib_folder = new
+                app.flash(f"Renamed the folder to '{new}'", 3)
+            elif kind == "new":
+                new = os.path.basename(PJ.make_folder(root, text))
+                app.flash(f"Made the folder '{new}': drag looks onto it", 4)
+        except (OSError, ValueError) as e:
+            app.flash(f"Couldn't do that: {e}", 5)
+        S.lib_edit = None
+        imgui.close_current_popup()
+    elif cancel:
+        S.lib_edit = None
+        imgui.close_current_popup()
+    imgui.end_popup()
 
 
 def grab_feedback_shot(ctx, win):
@@ -2208,8 +2503,7 @@ def sidebar(app):
 
 def settings_list(app):
     """The Settings tab's cards (the Settings panel in the Custom layout)."""
-    return [("AI detection", fa.ICON_FA_USER, lambda: mask_section(app)),
-            ("Tempo", fa.ICON_FA_DRUM, lambda: tempo_section(app)),
+    return [("AI detection", fa.ICON_FA_USER, lambda: mask_section(app)),   # (Tempo: inside the Audio card)
             ("Transitions", fa.ICON_FA_WAND_MAGIC_SPARKLES, lambda: transitions_section(app)),
             ("Output", fa.ICON_FA_TV, lambda: output_section(app)),
             ("MIDI", fa.ICON_FA_SLIDERS, lambda: midi_section(app)),
@@ -2738,7 +3032,29 @@ def audio_section(app, meters=True):
     hit_sensitivity(app)
     if meters:
         audio_meters(app)
+    tempo_fold(app)
 
+
+def tempo_fold(app):
+    """Tempo, folded inside the Audio card (it used to be its own card in Settings): where the beat comes from,
+    the bar and launch quantize. Closed until opened; it remembers."""
+    imgui.spacing()
+    imgui.push_font(S.bold, 12.5)
+    imgui.push_style_color(imgui.Col_.header, alpha(WHITE, .02))
+    imgui.push_style_color(imgui.Col_.header_hovered, alpha(WHITE, .05))
+    imgui.push_style_color(imgui.Col_.header_active, alpha(WHITE, .07))
+    imgui.push_style_color(imgui.Col_.text, DIM)
+    tp = app.tempo
+    opened = imgui.collapsing_header(f"{fa.ICON_FA_DRUM}   TEMPO   {tp.bpm:.1f} BPM · {tempo.SOURCES[tp.source]}"
+                                     f"###audio_tempo")
+    imgui.pop_style_color(4)
+    imgui.pop_font()
+    if imgui.is_item_hovered() and not opened:
+        imgui.set_tooltip("Where the beat comes from (audio, tap, manual or MIDI clock), the bar, and launch quantize")
+    if opened:
+        imgui.indent(sc(6))
+        tempo_section(app)
+        imgui.unindent(sc(6))
 
 def hit_sensitivity(app):
     """How easily each drum counts as a hit, one slider per drum (raising the hats leaves the kick as it was)."""
@@ -2838,7 +3154,8 @@ def effects_section(app):
     gap = 6
     w_small = sc(40)
     avail = imgui.get_content_region_avail().x
-    if neon_button(f"{fa.ICON_FA_PLUS}   Add effect", CYAN, V(avail - 7 * (w_small + gap), 0)):
+    save_w = sc(120)
+    if neon_button(f"{fa.ICON_FA_PLUS}   Add effect", CYAN, V(avail - 7 * (w_small + gap) - save_w - gap, 0)):
         S.lib_target, S.open_lib = None, True
     imgui.same_line(0, gap)
     if neon_button(f"{fa.ICON_FA_LIST if S.fx_view == 0 else fa.ICON_FA_TABLE_CELLS_LARGE}##view", CYAN,
@@ -2874,6 +3191,12 @@ def effects_section(app):
     if neon_button(f"{fa.ICON_FA_ROTATE_RIGHT}##redo", DIM, V(w_small, 0),
                    tip=f"Redo [Ctrl+Y]  ({len(app.redo_stack)} step{'s' if len(app.redo_stack) != 1 else ''})"):
         app.undo(redo=True)
+    imgui.same_line(0, gap)
+    # Save look sits with the effects it saves (it used to be on the playlist bar)
+    if neon_button(f"{fa.ICON_FA_FLOPPY_DISK}  Save look##fxsave", MAGENTA, V(save_w, 0),
+                   tip="Save these effects, with their settings, as a look: it goes into this project's playlist\n"
+                       "and the Looks library [Ctrl+L]. Save the whole project: Ctrl+S"):
+        S.open_save = True
     if S.open_lib:   # requested here or by a group's "+ Add" (which lives in another ID scope)
         S.open_lib = False
         imgui.open_popup("library")
@@ -4639,21 +4962,17 @@ def auto_controls(app, nxt):
         imgui.end_popup()
 
 
-LOOK_BUTTONS_W = 130 + 110 + 6   # Library + Save look, at the playlist's right end (unscaled)
+LOOK_BUTTONS_W = 110   # Library, at the playlist's right end (unscaled)
 
 
 def look_file_buttons(app, nxt):
-    """The Looks library and Save look (projects, importing and exporting: the File menu)."""
-    lib_w, save_w = sc(110), sc(130)
+    """The Looks library, beside the playlist it feeds. Save look is on the Effects row (and the playlist's
+    + tile, Ctrl+L); projects, importing and exporting are in the File menu."""
+    lib_w = sc(110)
     nxt(lib_w, 6)
     if neon_button(f"{fa.ICON_FA_SWATCHBOOK}   Library", VIOLET, V(lib_w, 0), active=S.library_open,
                    tip="Looks library: every look you've saved, to add to this project's playlist [Ctrl+B]"):
         S.library_open = not S.library_open
-    nxt(save_w, 6)
-    if neon_button(f"{fa.ICON_FA_FLOPPY_DISK}   Save look", MAGENTA, V(save_w, 0),
-                   tip="Save every effect in the chain, with its settings, as a look in this project's playlist\n"
-                       "(and in the Looks library) [Ctrl+L]. Save the whole project: Ctrl+S"):
-        S.open_save = True
 
 
 UNIT_RANGES = [(0.1, 10.0, "%.1f s"), (0.25, 32.0, "%.2g beats"), (0.25, 8.0, "%.2g bars")]
@@ -4720,7 +5039,7 @@ def tempo_strip(app, nxt=None):
                 ("CLK" if tp.source == tempo.MIDI_CLOCK else tempo.SOURCES[tp.source][:3].upper()))
     imgui.invisible_button("##bpm", V(bw, h))
     if imgui.is_item_hovered():
-        imgui.set_tooltip(f"Tempo: {tp.bpm:.1f} BPM from {tempo.SOURCES[tp.source]}  (Settings > Tempo)\n"
+        imgui.set_tooltip(f"Tempo: {tp.bpm:.1f} BPM from {tempo.SOURCES[tp.source]}  (Audio card > Tempo)\n"
                           "T taps the tempo, B makes this beat beat 1 of the bar")
     step(sc(54), 6)
     if neon_button("TAP##tap", CYAN, V(sc(54), 0), glfw.get_time() - (tp.taps[-1] if tp.taps else -9) < .12,
@@ -4735,7 +5054,7 @@ def tempo_strip(app, nxt=None):
             and not app.midi_learn:
         app.resync_bar()
     midi_spot(app, ("app", "resync"))
-    # launch quantize too, if there's room before the buttons on the right (always in Settings > Tempo)
+    # launch quantize too, if there's room before the buttons on the right (always in Audio card > Tempo)
     if nxt is None:
         room = (imgui.get_window_width() - 16 - sc(130)
                 - (imgui.get_item_rect_max().x - imgui.get_window_pos().x))
@@ -4755,7 +5074,7 @@ def tempo_strip(app, nxt=None):
 
 
 def tempo_section(app):
-    """Settings > Tempo: where the beat comes from, the bar, and launch quantize."""
+    """Audio card > Tempo: where the beat comes from, the bar, and launch quantize."""
     tp = app.tempo
     label("Source")
     src = segmented("tsrc", tempo.SOURCES, tp.source, CYAN)
@@ -4919,12 +5238,13 @@ def thumb_texture(app, name):
     return tex
 
 
-def deck(app, panel=False):
+def deck(app, panel=False, stacked=False):
     """Beside the tiles: what's cued (or waiting / fading), the crossfader with what's at each end, and Take.
     The fader's start is whichever end it sits nearer once a fade is done, so after a full fade the next look
-    comes in on the way back (like A / B decks)."""
+    comes in on the way back (like A / B decks). stacked: above the tiles, full width (a narrow playlist column)."""
     imgui.push_style_var(imgui.StyleVar_.item_spacing, V(4, 3))
-    imgui.begin_child("deck", V(0 if panel else sc(232), 0), 0 if panel else imgui.ChildFlags_.borders,
+    size = V(0, sc(112)) if stacked else V(0 if panel else sc(232), 0)
+    imgui.begin_child("deck", size, 0 if panel else imgui.ChildFlags_.borders,
                       imgui.WindowFlags_.no_scrollbar | imgui.WindowFlags_.no_scroll_with_mouse)
     on_air = app.xf_live[0] if app.xf_live else app.current_preset
     left, right = (on_air, app.cued) if app.xf_dir > 0 else (app.cued, on_air)
@@ -5845,11 +6165,19 @@ def tiles(app, panel_h, with_deck=True):
     # fixed-size tiles that wrap into more rows as the panel gets taller (scroll for the rest)
     th = sc(96)
     tile = V(th * 1.6, th)
-    if with_deck:   # the Custom layout has the deck in a panel of its own
-        deck(app)
-        imgui.same_line(0, 10)
+    if with_deck:
+        # a narrow playlist (a column at the side, in the Custom layout): the deck goes above the tiles
+        stacked = imgui.get_content_region_avail().x < sc(232) + 10 + tile.x * 1.5
+        deck(app, stacked=stacked)
+        if not stacked:
+            imgui.same_line(0, 10)
     imgui.begin_child("tiles", V(0, 0))
-    per_row = max(1, int((imgui.get_content_region_avail().x + 10) // (tile.x + 10)))
+    # as many per row as come nearest their usual size, then sized to fill the row exactly (same shape), so a
+    # narrow column fits two across and a wide bar has no ragged gap at the end
+    aw = imgui.get_content_region_avail().x
+    per_row = max(1, round((aw + 10) / (tile.x + 10)))
+    tw = max(sc(70), (aw - 10 * (per_row - 1)) / per_row)
+    tile = V(tw, tw / 1.6)
     move = None
     for i, name in enumerate(list(app.playlist)):
         if i % per_row:
@@ -5957,6 +6285,14 @@ def tiles(app, panel_h, with_deck=True):
                                   "wrong in front of a crowd. One per project.")
             if imgui.selectable(f"{fa.ICON_FA_FLOPPY_DISK}   Overwrite with current look", False)[0]:
                 app.save_preset(name)
+            there = app.in_library(name)
+            if imgui.selectable(f"{fa.ICON_FA_SWATCHBOOK}   " + ("Update it in the Looks library" if there else
+                                                               "Add to the Looks library"), False)[0]:
+                lib_add(app, [name])
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("The Looks library keeps your looks for any project (Library button, Ctrl+B).\n"
+                                  + ("Replaces the library's copy with this one." if there else
+                                     "You can also drag this tile onto the library window or one of its folders."))
             if imgui.selectable(f"{fa.ICON_FA_FILE_EXPORT}   Export this look...", False)[0]:
                 app.ask_export([name])
             if imgui.selectable(f"{fa.ICON_FA_CAMERA}   Update thumbnail (from the output now)", False)[0]:

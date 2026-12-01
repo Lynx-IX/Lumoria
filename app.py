@@ -39,6 +39,7 @@ import audio as A
 from audio import AudioAnalyzer, list_inputs
 import feedback as FB
 import projects as PJ
+import opener
 from shared import (AUTO_OFF, AUTO_PLAYLIST, AUTO_RANDOM, DATA, FROZEN, HERE, LOOK_MORPH, MOD_AUDIO, MOD_OFF, MOD_WAVE,
                     RESOLUTIONS, TRANSITIONS, VERSION, save_json, save_text)
 from lookcheck import clean_look, clean_meta, clean_thumb
@@ -71,6 +72,7 @@ LIBRARY_DIR, PROJECTS_DIR = PJ.folders(DATA, FROZEN and "--selftest" not in sys.
 MIDI_FILE = os.path.join(DATA, "midi_map.json")   # MIDI mappings (global, not per look)
 MIDI_OUT_FILE = os.path.join(DATA, "midi_out.json")   # which MIDI outputs get button lights (see midi_feedback)
 DELETED_DIR = os.path.join(DATA, "Recently deleted")   # deleted looks wait here (Restore brings one back)
+INBOX = os.path.join(DATA, "open-inbox")   # files a second start hands to the running LumaTRX (opener.py)
 DELETED_KEEP = 50                                    # how many are kept (the oldest go first)
 RUNNING_FILE = os.path.join(DATA, ".running")   # exists while LumaTRX runs (see App.unclean)
 VCAM_FPS = 60
@@ -1732,19 +1734,28 @@ class App:
                 self.save_project_state()
         self.check_project()
 
-    def add_to_library(self, name):
-        """Copy a look into the library (a newer save of the same name replaces it there)."""
+    def add_to_library(self, name, folder=None):
+        """Copy a look into the library. A look of that name already there (in any folder) is updated where it
+        is; folder ("" = not in a folder, else a folder's name) puts it there. Its library path, or None."""
         try:
             pkg = self.look_package(name)
         except (OSError, ValueError):
             return None
-        path = os.path.join(LIBRARY_DIR, PJ.safe_name(name) + PJ.LOOK_EXT)
+        safe = PJ.safe_name(name)
+        path = next((p for n, p, _f in PJ.all_library_looks(LIBRARY_DIR) if n.lower() == safe.lower()),
+                    os.path.join(LIBRARY_DIR, safe + PJ.LOOK_EXT))
         try:
             os.makedirs(LIBRARY_DIR, exist_ok=True)
             save_json(path, dict(lumatrx="look", version=1, **pkg))
-        except OSError:
+            if folder is not None:
+                path = PJ.move_look(path, LIBRARY_DIR, folder)
+        except (OSError, ValueError):
             return None
         return path
+
+    def in_library(self, name):
+        safe = PJ.safe_name(name).lower()
+        return any(n.lower() == safe for n, _p, _f in PJ.all_library_looks(LIBRARY_DIR))
 
     def save_project(self, path=None, quiet=False):
         """Write the project file: its looks (copies), their transitions and timing, and the settings. Untitled:
@@ -1902,6 +1913,33 @@ class App:
             data = dict(lumatrx="playlist", version=1, looks=looks)
         save_json(path, data)
         return len(looks)
+
+    def open_files(self, paths, library_folder=None):
+        """LumaTRX files from Explorer (double-clicked, or dragged onto the window). Looks and playlists go to the
+        end of the playlist - or, with library_folder ("" = not in a folder, else a folder's name; dropped on the
+        Looks library), into the library. A project opens (asking first if this one has unsaved changes)."""
+        added, in_lib = [], []
+        for p in paths:
+            kind = opener.kind_of(p)
+            try:
+                if kind is None:
+                    self.flash(f"'{os.path.basename(p)}' isn't a LumaTRX look, playlist or project", 5)
+                elif kind == "project":
+                    self.project_action("recent", p)
+                elif library_folder is not None:
+                    in_lib += PJ.import_to_library(p, LIBRARY_DIR, library_folder)
+                else:
+                    added += self.import_looks(p)
+            except (OSError, ValueError) as e:
+                self.flash(f"Couldn't open {os.path.basename(p)}: {e}", 6)
+        if added:
+            self.check_project()
+            self.flash(f"Added {len(added)} look{'s' if len(added) != 1 else ''} to the playlist: "
+                       f"{', '.join(added[:4])}{'...' if len(added) > 4 else ''}", 5)
+        if in_lib:
+            self.flash(f"Put {len(in_lib)} look{'s' if len(in_lib) != 1 else ''} into the Looks library"
+                       + (f" ('{library_folder}')" if library_folder else "") + f": {', '.join(in_lib[:4])}", 5)
+        return added, in_lib
 
     def import_looks(self, path):
         """Add the look(s) in a .lumatrx-look / .lumatrx-playlist file to the end of the playlist. Names that are
@@ -4211,6 +4249,13 @@ APP_ID = "LumaTRX.VisualFXEngine"
 
 
 def main():
+    # double-clicked files (Explorer passes them as arguments). One LumaTRX per data folder: a second start hands
+    # its files to the running one and quits (opener.py); the self-test always runs on its own.
+    selftest_run = "--selftest" in sys.argv
+    start_files = opener.files_from_argv(sys.argv)
+    if not selftest_run and not opener.first_instance(DATA):
+        opener.hand_over(INBOX, start_files)
+        return
     # our own taskbar identity: without it Windows files the windows under python.exe and shows Python's icon
     if os.name == "nt":
         try:
@@ -4246,7 +4291,12 @@ def main():
     glfw.focus_window(win)
 
     app = App(ctx, out_win)
-    selftest = 0 if "--selftest" in sys.argv else None   # build check: see run_selftest
+    selftest = 0 if selftest_run else None   # build check: see run_selftest
+    dropped = []   # files dragged onto the window from Explorer (taken after poll_events)
+    glfw.set_drop_callback(win, lambda _w, paths: dropped.extend(paths))
+    if start_files:
+        app.open_files(start_files)
+    inbox_t = 0.0
     try:
         while not glfw.window_should_close(win) and not app.restart_requested:
             if selftest is not None:
@@ -4254,6 +4304,18 @@ def main():
                 if run_selftest(app, selftest):
                     break
             glfw.poll_events()
+            if dropped:   # onto the Looks library window: into the library; anywhere else: the playlist
+                paths, dropped[:] = list(dropped), []
+                app.open_files(paths, ui.library_drop_folder(*glfw.get_cursor_pos(win)))
+            if glfw.get_time() - inbox_t > 0.5:   # a double-clicked file handed over by a second start
+                inbox_t = glfw.get_time()
+                for paths in opener.take(INBOX) or []:
+                    if glfw.get_window_attrib(win, glfw.ICONIFIED):
+                        glfw.restore_window(win)
+                    glfw.focus_window(win)
+                    glfw.request_window_attention(win)   # (Windows may not let it jump in front: it flashes)
+                    if paths:
+                        app.open_files(paths)
             impl.process_inputs()
             glfw.make_context_current(win)
 
@@ -4295,6 +4357,7 @@ def main():
         impl.shutdown()
         glfw.terminate()
     if app.restart_requested:  # relaunch with the updated code (camera and windows are released above)
+        opener.release()   # or the new one would think this one is still running and hand over to it
         subprocess.Popen([sys.executable] if FROZEN else [sys.executable, os.path.join(HERE, "app.py")],
                          cwd=DATA if FROZEN else HERE)
 

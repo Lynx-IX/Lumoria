@@ -266,8 +266,11 @@ class Effect:
         return [base[0] * r, base[1] * r]
 
     def hears(self):
-        """Whether the music reaches this effect at all (off: its shader hears silence)."""
-        return self.always_hears or self.mod == MOD_AUDIO or any(a.get("shape") == 7 for a in self.autos.values())
+        """Whether the music reaches this effect at all (off: its shader hears silence). A slider that follows an
+        Airloom source doesn't count: it follows that source, and the effect's own built-in reactions (kick
+        pulses and the like) must not start hearing the whole mix because of it."""
+        return self.always_hears or self.mod == MOD_AUDIO or any(
+            a.get("shape") == 7 and not airloom.is_key(a.get("air")) for a in self.autos.values())
 
     def apply_uniforms(self, prog, size, dt, level, beat):
         set_u(prog, "u_res", size)
@@ -493,6 +496,7 @@ class Pipeline:
                          swell=(0.0, 0.0, 0.0, 0.0), music=(0.0, 0.0, 0.0, 0.0),
                          count=0.0, since=10.0, len=0.5)
         self.level_of = None   # (effect, t) -> its audio level, for effects that listen to their own source
+        self.air_of = None     # effect -> (level, hit) of the Airloom source it listens to, or None (beat_for)
         self.transition, self.trans_time, self.wave_rate = 0, 1.0, 0.25
         self.trans_unit, self.trans_secs = 0, 1.0   # trans_time is in seconds / beats / bars; trans_secs = seconds
         self.override = None   # (style, seconds, until time) while a look with its own transition fades in
@@ -1013,6 +1017,17 @@ class Pipeline:
         work.tex.use(5)
         self.comb_vao.render(vertices=3)
 
+    def beat_for(self, f):
+        """What an effect's shader hears of the music. An Audio effect that listens to an Airloom source hears only
+        that source: its level stands in for bass / mids / highs and its hits for every drum hit, and the mix's
+        slower measures are quiet - so a pad-driven effect doesn't pulse on the drums. Otherwise the whole mix."""
+        air = self.air_of(f) if self.air_of and f.mod == MOD_AUDIO else None
+        if air is None:
+            return self.beat
+        lv, hit = air
+        return dict(self.beat, bands=(lv, lv, lv), hits=(hit, hit, hit, hit), slow=(lv, 0.0, 0.0, 0.5),
+                    width=0.0, swell=(0.0, 0.0, 0.0, 0.0), music=(0.0, 0.0, 0.0, 0.0))
+
     def run_chain(self, items, inp, ping, scale=1.0, frame=True):
         """Run a list of effects/groups over inp, ping-ponging between the two targets; returns the result.
         scale multiplies every effect's amount (look crossfades use it for Grow). frame: this chain works on the
@@ -1118,7 +1133,7 @@ class Pipeline:
                     for j, pair in enumerate(f.state):
                         pair[new if j < s else f.parity].tex.use(4 + j)
                     f.state[s][new].fbo.use()
-                    f.apply_uniforms(sprog, (W, H), dt, lv, self.beat)
+                    f.apply_uniforms(sprog, (W, H), dt, lv, self.beat_for(f))
                     set_u(sprog, "u_plate_on", 1.0 if self.plate else 0.0)
                     svao.render(vertices=3)
                 f.parity = new
@@ -1127,7 +1142,7 @@ class Pipeline:
             if f.mesh:
                 self.run_mesh(f, (W, H), dt, lv)
             dst.fbo.use()
-            f.apply_uniforms(f.prog, (W, H), dt, lv, self.beat)
+            f.apply_uniforms(f.prog, (W, H), dt, lv, self.beat_for(f))
             set_u(f.prog, "u_masp", self.layer_asp())
             set_u(f.prog, "u_mlive", self.layer_live())
             set_u(f.prog, "u_plate_on", 1.0 if self.plate else 0.0)
@@ -1253,7 +1268,7 @@ class Pipeline:
         prog = m["prog"]
         sc["ms"].use()
         sc["ms"].clear(0.0, 0.0, 0.0, 0.0, depth=1.0)
-        f.apply_uniforms(prog, size, dt, level, self.beat)
+        f.apply_uniforms(prog, size, dt, level, self.beat_for(f))
         set_u(prog, "u_fog", m["fog"])
         set_u(prog, "u_mlive", self.layer_live())
         set_u(prog, "u_plate_on", 1.0 if self.plate else 0.0)
@@ -1278,13 +1293,13 @@ class Pipeline:
         prog, vao = pts["update"]
         old.tex.use(10)
         new.fbo.use()
-        f.apply_uniforms(prog, size, dt, level, self.beat)
+        f.apply_uniforms(prog, size, dt, level, self.beat_for(f))
         vao.render(vertices=3)
         pts["cur"] = 1 - pts["cur"]
         target.use()
         new.tex.use(10)
         prog, vao = pts["draw"]
-        f.apply_uniforms(prog, size, dt, level, self.beat)
+        f.apply_uniforms(prog, size, dt, level, self.beat_for(f))
         set_u(prog, "u_mix", mix)
         set_u(prog, "u_tw", tuple(f.tw))
         self.ctx.enable(moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
@@ -1495,6 +1510,7 @@ class App:
     def __init__(self, ctx, out_win):
         self.pipe = Pipeline(ctx)
         self.pipe.level_of = self.effect_level
+        self.pipe.air_of = self.air_hearing
         self.auto_state = {}   # (effect uid, setting) -> [smoothed level, last time]: audio-driven sliders' own meters
         self.auto_live = {}    # (effect uid, setting) -> (what it hears, what it drives 0..1), for the menu's meters
         self.out_win = out_win
@@ -3317,6 +3333,15 @@ class App:
             nx, ny = rnd(i, 1) * 2 - 1, rnd(i, 2) * 2 - 1
             dx, dy = px + (nx - px) * k, py + (ny - py) * k
         return [bx + dx * size / asp, by + dy * size]
+
+    def air_hearing(self, f):
+        """(level, hit) of the Airloom source an effect listens to (its own Listens to), or None if it listens to
+        the mix. Both come from the one source, whichever of its level or hits the effect picked."""
+        k = airloom.split_key(f.listen)
+        if not k:
+            return None
+        return (self.airloom.source(airloom.key_for(k[1], "level"))[1],
+                self.airloom.source(airloom.key_for(k[1], "hits"))[1])
 
     def effect_level(self, f, t):
         """The audio level an Audio-driven effect follows: its own source (or the main React to), smoothed by

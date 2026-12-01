@@ -290,6 +290,22 @@ class Receiver:
                 put("Other", s)
         return [(h, sections[h]) for h in order]
 
+    def menu(self):
+        """grouped() for the Listens to menu, where a heading named after one of Airloom's groups IS that group (so
+        the whole group can be followed right where its loops are listed), and such a group isn't listed again
+        under Groups. [(heading, the group's source or None, [sources])]."""
+        groups = {s["name"]: s for s in self.sources if s["kind"] in ("group", "livegroup")}
+        rows, used = [], set()
+        for head, srcs in self.grouped():
+            g = groups.get(head) if head not in KIND_NAMES.values() and head != "Loops and samples" else None
+            if g and g["id"] not in used:
+                used.add(g["id"])
+            else:
+                g = None
+            rows.append((head, g, srcs))
+        rows = [(h, g, [s for s in srcs if s["id"] not in used]) for h, g, srcs in rows]
+        return [(h, g, srcs) for h, g, srcs in rows if g or srcs]
+
     def status(self):
         if self.error:
             return self.error

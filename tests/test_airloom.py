@@ -251,6 +251,19 @@ class TestMenu(unittest.TestCase):
         self.assertTrue(r.is_here("air:level:ch:1"))
         self.assertFalse(r.is_here("air:level:ch:9"))
 
+    def test_group_headings_are_the_groups(self):
+        """A heading named after an Airloom group is that group (clickable), and isn't listed again under Groups."""
+        r, clock = receiver()
+        r.feed(packet(1, [src("ch:1", name="Kick", group="Drums"), src("ch:2", name="Pad", group="Keys"),
+                          src("grp:1", name="Drums", kind="group"), src("grp:2", name="Empty", kind="group"),
+                          src("in:1", name="Mic", kind="input")]), clock())
+        run(r, clock, 1 / 60)
+        got = [(h, g and g["id"], [s["name"] for s in ss]) for h, g, ss in r.menu()]
+        self.assertEqual(got, [("Drums", "grp:1", ["Kick"]),   # the heading is the Drums group
+                               ("Keys", None, ["Pad"]),          # no Keys group sent: just a heading
+                               ("Groups", None, ["Empty"]),      # Drums isn't listed twice
+                               ("Inputs", None, ["Mic"])])
+
     def test_choice_survives_a_saved_look(self):
         look = dict(version=2, effects=[dict(id="glow", on=True, amt=0.5, listen="air:hits:grp:9",
                                              listen_name="Drums",

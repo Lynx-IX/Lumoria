@@ -4537,23 +4537,36 @@ def airloom_items(app, cur_key, saved_name):
         imgui.text_colored(DIM, "Airloom is sending no loops yet")
     avail = imgui.get_content_region_avail().x
     hw = imgui.calc_text_size("hits").x + sc(14)
-    for head, srcs in air.grouped():
-        imgui.text_colored(DIM, head)
+
+    def row(s, what, heading=False):
+        """One source: its name (follow its level) and "hits" (a pulse on each of its hits)."""
+        nonlocal picked
+        lk, hk = airloom.key_for(s["id"]), airloom.key_for(s["id"], "hits")
+        name = s["name"] if s["on"] else f"{s['name']}  (stopped)"
+        if heading:
+            imgui.push_font(S.bold, 16)
+        if imgui.selectable(f"{name}##al{s['id']}", cur_key == lk, 0,
+                            V(max(avail - hw - sc(18 if heading else 28), sc(60)), 0))[0]:
+            picked = lk
+        if heading:
+            imgui.pop_font()
+        if imgui.is_item_hovered():
+            imgui.set_tooltip(f"Follow how loud {what} is")
+        imgui.same_line(0, sc(4))
+        if imgui.selectable(f"hits##ah{s['id']}", cur_key == hk, 0, V(hw, 0))[0]:
+            picked = hk
+        if imgui.is_item_hovered():
+            imgui.set_tooltip(f"A pulse on each hit of {what}")
+
+    for head, group, srcs in air.menu():
+        if group:   # a group's heading is the group itself: follow all of it, or one of its loops below
+            row(group, f"the whole {group['name']} group", heading=True)
+        else:
+            imgui.text_colored(DIM, head)
+        imgui.indent(sc(10))
         for s in srcs:
-            lk, hk = airloom.key_for(s["id"]), airloom.key_for(s["id"], "hits")
-            name = s["name"] if s["on"] else f"{s['name']}  (stopped)"
-            imgui.indent(sc(10))
-            if imgui.selectable(f"{name}##al{s['id']}", cur_key == lk, 0,
-                                V(max(avail - hw - sc(18), sc(60)), 0))[0]:
-                picked = lk
-            if imgui.is_item_hovered():
-                imgui.set_tooltip(f"Follow how loud {s['name']} is")
-            imgui.same_line(0, sc(4))
-            if imgui.selectable(f"hits##ah{s['id']}", cur_key == hk, 0, V(hw, 0))[0]:
-                picked = hk
-            if imgui.is_item_hovered():
-                imgui.set_tooltip(f"A pulse on each hit of {s['name']}")
-            imgui.unindent(sc(10))
+            row(s, s["name"])
+        imgui.unindent(sc(10))
     return picked
 
 

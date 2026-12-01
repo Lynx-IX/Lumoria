@@ -199,9 +199,22 @@ def move_look(path, root, folder):
     return dst
 
 
-def import_to_library(src, root, folder=""):
+def in_library_dir(path, root):
+    """The library folder ("" or a folder's name) a file sits in, if it's one of the library's own; else None."""
+    try:
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+    except ValueError:   # another drive
+        return None
+    parts = rel.split(os.sep)
+    if rel.startswith("..") or len(parts) > 2:
+        return None
+    return parts[0] if len(parts) == 2 else ""
+
+
+def import_to_library(src, root, folder="", skip_existing=False):
     """Copy the look(s) in a look or playlist file (from anywhere, e.g. dragged in from Explorer) into the library
-    folder ("" = not in a folder). A name that's taken gets a number: nothing is overwritten. Returns the names."""
+    folder ("" = not in a folder). A name that's taken gets a number: nothing is overwritten - or, with
+    skip_existing, a look whose name is already anywhere in the library is left out. Returns the names copied."""
     with open(src, encoding="utf8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict):
@@ -215,9 +228,12 @@ def import_to_library(src, root, folder=""):
         raise ValueError("not a LumaTRX look or playlist file")
     dest = os.path.join(root, folder) if folder else root
     os.makedirs(dest, exist_ok=True)
+    have = {n.lower() for n, _p, _f in all_library_looks(root)} if skip_existing else set()
     names = []
     for pkg in looks:
         if not isinstance(pkg.get("look"), dict):
+            continue
+        if safe_name(pkg.get("name") or name_of(src)).lower() in have:
             continue
         dst = free_path(dest, pkg.get("name") or name_of(src), LOOK_EXT)
         out = {k: v for k, v in pkg.items() if k not in ("lumatrx", "lumoria", "version", "deleted")}

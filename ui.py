@@ -1667,6 +1667,10 @@ def library_window(app):
     """The Looks library: every look you've saved (Documents\\LumaTRX\\Looks). Click one to add it to this
     project's playlist - the project gets its own copy, so changing a look later never changes a prepared gig."""
     S.lib_rect, S.lib_rows = None, {}
+    if getattr(app, "reveal_library", None) is not None:   # a double-clicked look file: show it in the library
+        S.library_open, S.lib_folder, S.library_query = True, app.reveal_library or None, ""
+        app.reveal_library = None
+        imgui.set_next_window_focus()
     if not S.library_open:
         return
     A = app_module()

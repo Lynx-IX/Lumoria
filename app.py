@@ -1517,6 +1517,7 @@ class App:
         self.spout = None   # Spout sender while on (spout.SpoutSender)
         self.file_dialog = None   # (target: "main" or slot 0-2, kind "video"/"image", dialog)
         self.share_dialog = None  # ("export"/"import", dialog, details) while a look/playlist file dialog is open
+        self.reveal_library = None   # a library folder to open the Looks library at (a double-clicked look file)
         self.thumb_tried, self.preset_t = set(), 0.0   # looks thumbnailed this run; when the current look was fired
         self.msg, self.msg_until = "", 0.0
         self.playlist = self.load_playlist()   # saved looks, in show order
@@ -1914,11 +1915,15 @@ class App:
         save_json(path, data)
         return len(looks)
 
-    def open_files(self, paths, library_folder=None):
-        """LumaTRX files from Explorer (double-clicked, or dragged onto the window). Looks and playlists go to the
-        end of the playlist - or, with library_folder ("" = not in a folder, else a folder's name; dropped on the
-        Looks library), into the library. A project opens (asking first if this one has unsaved changes)."""
-        added, in_lib = [], []
+    def open_files(self, paths, library_folder=None, double_click=False):
+        """LumaTRX look, playlist and project files from outside. A project opens (asking first if this one has
+        unsaved changes). Looks and playlists:
+        - double-clicked in Explorer: into the Looks library (not in a folder; a name already there is left
+          alone) and the library window opens - or, for one of the library's own files, it just opens there;
+        - dropped on the Looks library (library_folder: "" = not in a folder, else a folder's name): into it;
+        - File > Import, or dropped anywhere else: the end of the playlist, and into the library unless a look of
+          that name is already there."""
+        added, in_lib, known = [], [], []
         for p in paths:
             kind = opener.kind_of(p)
             try:
@@ -1928,17 +1933,31 @@ class App:
                     self.project_action("recent", p)
                 elif library_folder is not None:
                     in_lib += PJ.import_to_library(p, LIBRARY_DIR, library_folder)
+                elif double_click:
+                    where = PJ.in_library_dir(p, LIBRARY_DIR)
+                    if where is not None:   # already one of the library's files: show it there
+                        known.append(PJ.name_of(p))
+                        self.reveal_library = where
+                    else:
+                        new = PJ.import_to_library(p, LIBRARY_DIR, "", skip_existing=True)
+                        in_lib += new
+                        known += [] if new else [PJ.name_of(p)]
+                        self.reveal_library = ""
                 else:
                     added += self.import_looks(p)
+                    in_lib += PJ.import_to_library(p, LIBRARY_DIR, "", skip_existing=True)
             except (OSError, ValueError) as e:
                 self.flash(f"Couldn't open {os.path.basename(p)}: {e}", 6)
+        listed = lambda names: f"{', '.join(names[:4])}{'...' if len(names) > 4 else ''}"
         if added:
             self.check_project()
-            self.flash(f"Added {len(added)} look{'s' if len(added) != 1 else ''} to the playlist: "
-                       f"{', '.join(added[:4])}{'...' if len(added) > 4 else ''}", 5)
-        if in_lib:
-            self.flash(f"Put {len(in_lib)} look{'s' if len(in_lib) != 1 else ''} into the Looks library"
-                       + (f" ('{library_folder}')" if library_folder else "") + f": {', '.join(in_lib[:4])}", 5)
+            self.flash(f"Added {listed(added)} to the playlist"
+                       + (" and the Looks library" if in_lib else " (already in the Looks library)"), 5)
+        elif in_lib:
+            self.flash(f"Put {listed(in_lib)} into the Looks library"
+                       + (f" ('{library_folder}')" if library_folder else ""), 5)
+        elif known:
+            self.flash(f"{listed(known)} {'is' if len(known) == 1 else 'are'} already in the Looks library", 4)
         return added, in_lib
 
     def import_looks(self, path):
@@ -2048,10 +2067,8 @@ class App:
                     if self.save_project(path) and self.after_save:
                         self.do_project_action(*self.after_save)
                 self.after_save = None
-            elif action == "import" and result:
-                added = [n for path in result for n in self.import_looks(path)]
-                self.flash(f"Imported {len(added)} look{'s' if len(added) != 1 else ''}" +
-                           (f": {', '.join(added[:4])}{'...' if len(added) > 4 else ''}" if added else ""), 5)
+            elif action == "import" and result:   # into the playlist, and the library if they're not there yet
+                self.open_files(result)
         except (OSError, ValueError) as e:
             self.flash(f"{'Export' if action == 'export' else 'Import'} failed: {e}", 6)
 
@@ -4295,7 +4312,7 @@ def main():
     dropped = []   # files dragged onto the window from Explorer (taken after poll_events)
     glfw.set_drop_callback(win, lambda _w, paths: dropped.extend(paths))
     if start_files:
-        app.open_files(start_files)
+        app.open_files(start_files, double_click=True)
     inbox_t = 0.0
     try:
         while not glfw.window_should_close(win) and not app.restart_requested:
@@ -4314,8 +4331,8 @@ def main():
                         glfw.restore_window(win)
                     glfw.focus_window(win)
                     glfw.request_window_attention(win)   # (Windows may not let it jump in front: it flashes)
-                    if paths:
-                        app.open_files(paths)
+                    if paths:   # double-clicked in Explorer while this LumaTRX was open
+                        app.open_files(paths, double_click=True)
             impl.process_inputs()
             glfw.make_context_current(win)
 

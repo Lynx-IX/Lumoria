@@ -179,17 +179,30 @@ class AudioAnalyzer:
         self.close()
         try:
             loop = isinstance(device, tuple) and device[0] == "loop"
+            stream = None
             if loop:   # an output device's sound: starts at once, so it calls through to the analyser set below
                 import loopback
                 target = []
                 stream = loopback.LoopbackStream(device[1], lambda *a: target and target[0](*a))
+            else:
+                # an input: through Windows' audio system directly too (200 ms of safety instead of PortAudio's
+                # ~25 ms, see loopback.LoopbackStream), found by its name; PortAudio if that isn't possible
+                try:
+                    import loopback
+                    dev_id = loopback.capture_id(name)
+                    if dev_id:
+                        target = []
+                        stream = loopback.LoopbackStream(dev_id, lambda *a: target and target[0](*a), loopback=False)
+                except Exception:
+                    stream = None
+            if stream is not None:
                 sr, ch = stream.samplerate, stream.channels
             else:
                 info = sd.query_devices(device)
                 sr = int(info["default_samplerate"])
                 ch = min(2, info["max_input_channels"])
             callback = self._make_callback(sr)
-            if loop:
+            if stream is not None:
                 target.append(callback)
                 self.stream = stream
             else:

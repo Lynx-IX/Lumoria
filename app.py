@@ -1537,6 +1537,7 @@ class App:
         self.recorder = recorder.Recorder()
         self.rec_folder = os.path.join(os.path.expanduser("~"), "Videos", "LumaTRX")
         self.rec_format, self.rec_fps, self.rec_sound = 0, 60, True
+        self.rec_lost0 = 0   # the input's lost-sound count when the recording started
         self.spout = None   # Spout sender while on (spout.SpoutSender)
         self.file_dialog = None   # (target: "main" or slot 0-2, kind "video"/"image", dialog)
         self.share_dialog = None  # ("export"/"import", dialog, details) while a look/playlist file dialog is open
@@ -2167,9 +2168,16 @@ class App:
         if rec.recording:
             self.audio.tap = None
             path = rec.stop()
+            lost_s = (getattr(self.audio.stream, "lost_frames", 0) - self.rec_lost0) / max(self.audio.rate, 1)
+            gone = max(lost_s, rec.padded)   # sound that didn't arrive in time: filled with silence, so it stays in sync
             self.flash(f"Saved {os.path.basename(path)} ({rec.seconds():.0f} s)"
-                       + (f", {rec.dropped} frames skipped" if rec.dropped > 10 else ""), 5)
+                       + (f", {rec.dropped} frames skipped" if rec.dropped > 10 else "")
+                       + (f". {gone * 1000:.0f} ms of sound didn't arrive in time (filled with silence, so it stays "
+                          f"in sync)" if gone >= 0.05 else ""), 8 if gone >= 0.05 else 5)
+            if gone >= 0.05:
+                print(f"[record] {gone:.3f} s of sound filled with silence ({path})", flush=True)
             return
+        self.rec_lost0 = getattr(self.audio.stream, "lost_frames", 0)
         self.pipe.out_full = [False, False]   # nothing left over from the last recording
         sound = (self.audio.rate, self.audio.channels) if self.rec_sound and self.audio.stream else None
         rec.start(self.rec_folder, self.pipe.size, self.rec_fps, self.rec_format, sound)

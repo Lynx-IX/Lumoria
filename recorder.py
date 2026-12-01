@@ -88,6 +88,7 @@ class Recorder:
         self.found = None   # the H.264 encoder the helper picked on this PC ("" if none), once it knows
         self.ready = False   # the helper has the file open and takes frames
         self.fps, self.t0, self.dropped, self.sound = 30, None, 0, False
+        self.padded = 0.0   # the last recording: seconds of silence added at the end (sound lost on the way)
         self._conn, self._proc, self._shm, self._free = None, None, None, []
         self._send_lock, self._state = threading.Lock(), "idle"   # idle / starting / recording / stopping
         self._launch_lock, self._t0_wall, self._length = threading.Lock(), 0.0, 0.0
@@ -139,6 +140,7 @@ class Recorder:
                 elif msg[0] == "done":
                     if msg[1]:
                         self.error = msg[1]
+                    self.padded = msg[2] if len(msg) > 2 else 0.0   # seconds of silence added so sound ends with the picture
                     self._done.set()
         except (EOFError, OSError):
             self._conn, self.ready = None, False
@@ -156,7 +158,7 @@ class Recorder:
         os.makedirs(folder, exist_ok=True)
         self.path = os.path.join(folder, time.strftime("LumaTRX %Y-%m-%d %H-%M-%S") + FORMATS[fmt][1])
         self.fps, self.error, self.ready, self.sound = fps, None, False, bool(sound)
-        self.t0, self.dropped, self._state = None, 0, "starting"
+        self.t0, self.dropped, self._state, self.padded = None, 0, "starting", 0.0
         self._aq.clear()
         w, h = size
         self._frame_bytes = w * h * 3
@@ -335,22 +337,24 @@ def worker_main(address):
                 shm.close()
             continue
         conn.send(("ready", vcodec))
-        written, samples, error, rgb = 0, 0, None, None
+        written, samples, error, rgb, padded = 0, 0, None, None, 0.0
         limiter = Limiter(audio.rate) if audio else None
         frame_bytes = w * h * 3
+
+        def put_sound(data):
+            nonlocal samples
+            frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(data.reshape(1, -1)), format="flt", layout=layout)
+            frame.sample_rate, frame.pts = audio.rate, samples
+            frame.time_base = Fraction(1, audio.rate)
+            samples += data.shape[0]
+            box.mux(audio.encode(frame))
         try:
             while True:
                 msg = conn.recv()
                 if msg[0] == "stop":
                     break
                 if msg[0] == "a":
-                    data = limiter.process(np.frombuffer(msg[1], np.float32).reshape(-1, msg[2]))
-                    frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(data.reshape(1, -1)), format="flt",
-                                                       layout=layout)
-                    frame.sample_rate, frame.pts = audio.rate, samples
-                    frame.time_base = Fraction(1, audio.rate)
-                    samples += data.shape[0]
-                    box.mux(audio.encode(frame))
+                    put_sound(limiter.process(np.frombuffer(msg[1], np.float32).reshape(-1, msg[2])))
                     continue
                 _, slot, t = msg
                 start = slot * frame_bytes
@@ -365,6 +369,14 @@ def worker_main(address):
                     written += 1
             box.mux(video.encode())
             if audio:
+                # the sound ends with the picture: whatever it's short of (sound lost on the way) becomes silence at
+                # the end, so a player never runs out of sound early. Reported, so it isn't a surprise.
+                short = int(written / fps * audio.rate) - samples
+                if short > audio.rate // 20:   # (under 50 ms is just where the two happened to start)
+                    padded = short / audio.rate
+                    chans = 2 if layout == "stereo" else 1
+                    for i in range(0, short, 4096):
+                        put_sound(np.zeros((min(4096, short - i), chans), np.float32))
                 box.mux(audio.encode())
         except Exception as e:
             error = f"Recording stopped: {e}"
@@ -375,7 +387,7 @@ def worker_main(address):
                 pass
             rgb = None   # let go of the shared memory view before closing it
             shm.close()
-        conn.send(("done", error))
+        conn.send(("done", error, padded))
 
 
 if __name__ == "__main__":

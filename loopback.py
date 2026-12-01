@@ -14,8 +14,9 @@ import comtypes
 import numpy as np
 from comtypes import CLSCTX_ALL, COMMETHOD, GUID, IUnknown
 
-E_RENDER, DEVICE_ACTIVE, CONSOLE = 0, 1, 0
-SHARED, LOOPBACK, SILENT = 0, 0x00020000, 0x2
+E_RENDER, E_CAPTURE, DEVICE_ACTIVE, CONSOLE = 0, 1, 1, 0
+SHARED, LOOPBACK, SILENT, DISCONTINUITY = 0, 0x00020000, 0x2, 0x1
+BUFFER = 2_000_000   # Windows keeps 200 ms of sound for us (100 ns units): LumaTRX can be held up that long and lose nothing
 
 
 class PROPERTYKEY(ctypes.Structure):
@@ -121,16 +122,18 @@ def _name(device):
         return "Output"
 
 
-def list_outputs():
-    """[(device id, name)] for the active output devices, Windows' default first."""
+def _endpoints(flow):
     try:
         comtypes.CoInitialize()
     except OSError:
         pass
     try:
         en = _enumerator()
-        default = en.GetDefaultAudioEndpoint(E_RENDER, CONSOLE).GetId()
-        devices = en.EnumAudioEndpoints(E_RENDER, DEVICE_ACTIVE)
+        try:
+            default = en.GetDefaultAudioEndpoint(flow, CONSOLE).GetId()
+        except Exception:
+            default = None
+        devices = en.EnumAudioEndpoints(flow, DEVICE_ACTIVE)
         out = []
         for i in range(devices.GetCount()):
             d = devices.Item(i)
@@ -141,13 +144,38 @@ def list_outputs():
         return []
 
 
-class LoopbackStream:
-    """Captures what one output device plays. Silence still arrives (as zeros), so a recording's sound keeps
-    pace with its picture even when nothing is playing (Windows sends nothing at all then)."""
+def list_outputs():
+    """[(device id, name)] for the active output devices, Windows' default first."""
+    return _endpoints(E_RENDER)
 
-    def __init__(self, device_id, callback):
-        self.device_id, self.callback = device_id, callback
+
+def list_capture():
+    """[(device id, name)] for the active input devices (microphones, interface inputs), Windows' default first."""
+    return _endpoints(E_CAPTURE)
+
+
+def capture_id(name):
+    """The input device id whose name is `name` (as sounddevice lists it under WASAPI), or None."""
+    want = (name or "").strip().lower()
+    return next((dev_id for dev_id, n in list_capture() if n.strip().lower() == want), None) if want else None
+
+
+class LoopbackStream:
+    """Captures one device with Windows' audio system directly: what an output plays (loopback=True, "What you
+    hear") or an input (loopback=False). Windows holds 200 ms of sound for it (BUFFER) and it collects every 5 ms,
+    so the visuals get sound within a few ms while LumaTRX can be held up a fifth of a second (a menu, a look
+    loading, Windows giving Airloom a turn) without losing any - through PortAudio an input had about 25 ms, and
+    every longer hold-up lost sound: recordings popped and ended early.
+
+    Whatever does go missing (Windows reports it) is filled with exactly as much silence, so the sound's timeline
+    never shrinks and a recording stays in sync. An output sends nothing while nothing plays, so silence is filled
+    in by the clock there too."""
+
+    def __init__(self, device_id, callback, loopback=True):
+        self.device_id, self.callback, self.loopback = device_id, callback, loopback
         self.samplerate, self.channels, self.error = 0, 0, None
+        self.lost_frames = 0   # sound Windows couldn't hand over in time (filled with silence), in frames
+        self.glitches = 0      # times that happened
         self._stop, self._thread = threading.Event(), None
         ready = threading.Event()
         self._thread = threading.Thread(target=self._run, args=(ready,), daemon=True)
@@ -178,39 +206,54 @@ class LoopbackStream:
             rate, ch, bits = fmt.nSamplesPerSec, fmt.nChannels, fmt.wBitsPerSample
             is_float = fmt.wFormatTag == 3 or (fmt.wFormatTag == 0xFFFE and
                                                WAVEFORMATEXTENSIBLE.from_address(fmt_ptr).SubFormat == FLOAT_FORMAT)
-            client.Initialize(SHARED, LOOPBACK, 2_000_000, 0, fmt_ptr, None)   # 200 ms buffer
+            client.Initialize(SHARED, LOOPBACK if self.loopback else 0, BUFFER, 0, fmt_ptr, None)
             capture = ctypes.cast(client.GetService(byref(IAudioCaptureClient._iid_)), POINTER(IAudioCaptureClient))
             client.Start()
         except Exception as e:
-            self.error = f"Couldn't listen to that output: {e}"
+            self.error = f"Couldn't listen to that {'output' if self.loopback else 'input'}: {e}"
             ready.set()
             return
         self.samplerate, self.channels = rate, min(ch, 2)
         ready.set()
         sample = c_float if is_float and bits == 32 else (c_int16 if bits == 16 else c_int32)
         scale = 1.0 if sample is c_float else float(2 ** (bits - 1))
-        t0, delivered = time.perf_counter(), 0
+        out_ch = min(ch, 2)
+        t0, delivered, pos0 = time.perf_counter(), 0, None
         try:
             while not self._stop.is_set():
                 got = False
                 while capture.GetNextPacketSize():
-                    data, frames, flags, _, _ = capture.GetBuffer()
+                    data, frames, flags, devpos, _ = capture.GetBuffer()
                     if flags & SILENT or not data:
                         block = np.zeros((frames, ch), np.float32)
                     else:
                         raw = np.ctypeslib.as_array(ctypes.cast(data, POINTER(sample)), (frames * ch,))
                         block = (raw.astype(np.float32) / scale).reshape(frames, ch)
                     capture.ReleaseBuffer(frames)
+                    if not self.loopback:   # an input runs on without a break: a jump in its position is lost sound
+                        if pos0 is None:
+                            pos0 = devpos - delivered
+                        gap = devpos - (pos0 + delivered)
+                        if 0 < gap <= rate * 2:
+                            self._deliver(np.zeros((gap, out_ch), np.float32), gap)
+                            delivered += gap
+                            self.lost_frames += gap
+                            self.glitches += 1
+                        elif gap:   # nonsense (the device restarted?): take its count from here
+                            pos0 = devpos - delivered
+                    elif flags & DISCONTINUITY:
+                        self.glitches += 1
                     self._deliver(block[:, :2], frames)
                     delivered += frames
                     got = True
-                # nothing playing: Windows sends nothing, so fill in silence to keep the clock honest
-                behind = int((time.perf_counter() - t0) * rate) - delivered
-                if not got and behind > rate // 20:
-                    self._deliver(np.zeros((behind, min(ch, 2)), np.float32), behind)
-                    delivered += behind
-                elif got and behind < -rate // 5:   # we're ahead (silence filled, then sound came): re-sync
-                    t0 = time.perf_counter() - delivered / rate
+                # an output sends nothing while nothing plays: fill in silence to keep the clock honest
+                if self.loopback:
+                    behind = int((time.perf_counter() - t0) * rate) - delivered
+                    if not got and behind > rate // 20:
+                        self._deliver(np.zeros((behind, out_ch), np.float32), behind)
+                        delivered += behind
+                    elif got and behind < -rate // 5:   # we're ahead (silence filled, then sound came): re-sync
+                        t0 = time.perf_counter() - delivered / rate
                 time.sleep(0.005)
         finally:
             try:

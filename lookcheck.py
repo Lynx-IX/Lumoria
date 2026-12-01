@@ -72,6 +72,9 @@ def _auto(a):
         out["base"] = _pair(a["base"], [0.5, 0.5], 0.0, 1.0)
     if "rng" in a:
         out["rng"] = _pair(a["rng"], [80.0, 250.0], 1.0, 30000.0)
+    for k in ("air", "air_name"):   # an Airloom source it follows (its id key) and the name it had
+        if _text(a.get(k)):
+            out[k] = _text(a[k])
     if a.get("resp") is not None:
         out["resp"] = _pair(a["resp"], [0.03, 0.14], 0.0, 30.0)
     out.setdefault("shape", 0)
@@ -115,6 +118,8 @@ def _effect(e):
         out["react"] = True
     if "listen" in e:
         out["listen"] = _text(e.get("listen")) or None
+    if _text(e.get("listen_name")):
+        out["listen_name"] = _text(e["listen_name"])
     out["rng"] = _pair(e.get("rng"), [80.0, 250.0], 1.0, 30000.0)
     out["resp"] = _pair(e["resp"], [0.03, 0.14], 0.0, 30.0) if e.get("resp") is not None else None
     if isinstance(e.get("chosen"), list):

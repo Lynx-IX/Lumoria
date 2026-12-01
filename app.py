@@ -35,6 +35,7 @@ from imgui_bundle.python_backends.glfw_backend import GlfwRenderer
 
 import effects as E
 import ui
+import airloom
 import audio as A
 from audio import AudioAnalyzer, list_inputs
 import feedback as FB
@@ -142,6 +143,7 @@ class Effect:
         # what an Audio-driven effect follows: None = the main "React to" setting, else an audio.SOURCES key;
         # rng = its frequency range (Hz) for "range"; resp = None (the main smoothing) or [attack, release] in s
         self.listen, self.rng, self.resp = None, [80.0, 250.0], None
+        self.listen_name = None      # an Airloom source's name, for when Airloom isn't open ("air:..." listen keys)
         self.follow, self.follow_t = 0.0, None   # its own smoothed level, when resp is set
         self.char, self.mresp = spec.get("char", 0), 0.5   # Music character (0 Reactive, 1 Swell, 2 Flow, 3 Rhythmic), response time 0..1
         self.live = 0.0
@@ -249,6 +251,7 @@ class Effect:
         self.target, self.tw, self.expanded, self.keep_out = f.target, list(f.tw), f.expanded, f.keep_out
         self.autos = copy_autos(f.autos)
         self.listen, self.rng, self.resp = f.listen, list(f.rng), list(f.resp) if f.resp else None
+        self.listen_name = f.listen_name
         self.char, self.mresp = f.char, f.mresp
         self.xs, self.xr = f.xs, f.xr
         self.pick, self.chosen = f.pick, list(f.chosen)
@@ -1496,6 +1499,10 @@ class App:
         self.auto_live = {}    # (effect uid, setting) -> (what it hears, what it drives 0..1), for the menu's meters
         self.out_win = out_win
         self.audio = AudioAnalyzer()
+        self.airloom = airloom.Receiver()   # Airloom's per-loop levels and hits (if it's open and sending)
+        self.air_was = False
+        if self.airloom.error:
+            print(f"[airloom] {self.airloom.error}", flush=True)
         self.cameras = list_cameras()
         self.audio_devs = list_inputs()
         self.source, self.source_label = None, "Test pattern"
@@ -2629,7 +2636,7 @@ class App:
         return dict(id=f.id, on=f.on, amt=f.amt, mod=f.mod, opacity=f.opacity, blend=f.blend,
                     centre=f.centre, opts=f.opts, params=f.pvals, speed=f.speed,
                     target=f.target, expanded=f.expanded, colours=f.colours, keep_out=f.keep_out, autos=f.autos,
-                    listen=f.listen, rng=f.rng, resp=f.resp, char=f.char, mresp=f.mresp, xs=f.xs, xr=f.xr,
+                    listen=f.listen, listen_name=f.listen_name, rng=f.rng, resp=f.resp, char=f.char, mresp=f.mresp, xs=f.xs, xr=f.xr,
                     pick=f.pick, chosen=f.chosen)
 
     def item_from_dict(self, e, by_id, used):
@@ -2675,7 +2682,8 @@ class App:
             f.mod = MOD_OFF
             f.autos.setdefault("amt", dict(shape=0, rate=1.0 / max(self.pipe.wave_rate, 0.01), unit=0,
                                            lo=f.amt * 0.1, hi=f.amt, phase=0.0, band=0))
-        f.listen = e.get("listen") if e.get("listen") in A.SOURCE_KEYS else None
+        f.listen = e.get("listen") if e.get("listen") in A.SOURCE_KEYS or airloom.is_key(e.get("listen")) else None
+        f.listen_name = e.get("listen_name") if isinstance(e.get("listen_name"), str) else None
         f.rng = [float(x) for x in e.get("rng", [80.0, 250.0])][:2]
         f.resp = [float(x) for x in e["resp"]][:2] if e.get("resp") else None
         f.char, f.mresp = int(e.get("char", 0)), float(e.get("mresp", 0.5))
@@ -3313,8 +3321,7 @@ class App:
     def effect_level(self, f, t):
         """The audio level an Audio-driven effect follows: its own source (or the main React to), smoothed by
         the main meter smoothing or its own attack / release."""
-        key = f.listen or self.band
-        target, level = self.audio.source(key, f.rng)
+        target, level = self.hear(f.listen or self.band, f.rng)
         resp = f.resp or f.char_resp()
         if not resp:
             return level * self.gain
@@ -3324,6 +3331,13 @@ class App:
             tau = resp[0] if target > f.follow else resp[1]
             f.follow = target if tau <= 1e-3 else f.follow + (target - f.follow) * (1 - math.exp(-dt / tau))
         return f.follow * self.gain
+
+    def hear(self, key, rng=None):
+        """(target, level) for anything a slider or effect can follow: one of audio.SOURCES, or an Airloom source
+        ("air:level:<id>" / "air:hits:<id>", at rest while Airloom isn't sending)."""
+        if airloom.is_key(key):
+            return self.airloom.source(key)
+        return self.audio.source(key, rng)
 
     AUDIO_FEELS = {   # one-click starting points for an audio-driven slider: attack, release (s), threshold, curve
         "Subtle": dict(resp=[0.12, 0.9], gain=1.0, gate=0.0, curve=-0.3),
@@ -3336,8 +3350,8 @@ class App:
         smoothed by its own attack / release (or the main smoothing), then shaped by Sensitivity, Threshold and
         Curve. A small Threshold ignores the quiet noise floor; a Curve above 0 lets only the loud parts move it,
         below 0 lets quiet details move it too."""
-        src = A.SOURCE_KEYS[min(a.get("band", 0), len(A.SOURCE_KEYS) - 1)]
-        target, level = self.audio.source(src, a.get("rng", [80.0, 250.0]))
+        src = a.get("air") if airloom.is_key(a.get("air")) else A.SOURCE_KEYS[min(a.get("band", 0), len(A.SOURCE_KEYS) - 1)]
+        target, level = self.hear(src, a.get("rng", [80.0, 250.0]))
         resp = a.get("resp") or f.char_resp()
         if resp:
             st = self.auto_state.setdefault((f.uid, key), [0.0, None])
@@ -3935,6 +3949,10 @@ class App:
         self.last_t = t
         au = self.audio
         au.update(t)
+        self.airloom.update()   # its own clock (the thread stamps packets with it)
+        if self.airloom.connected != self.air_was:   # Airloom opened or closed (or its feed was switched)
+            self.air_was = self.airloom.connected
+            self.flash(self.airloom.status() if self.air_was else "Airloom stopped sending: its sliders rest", 3)
         if self.band not in au.level:
             self.band = "bass"
 
@@ -4360,6 +4378,7 @@ def main():
             if src:
                 src.close()
         app.audio.close()
+        app.airloom.close()
         app.midi.close()   # free the ports, so a relaunch (or another program) can open them
         app.lights_off()
         app.midi_out.close()

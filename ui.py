@@ -23,6 +23,7 @@ import recorder
 import sysload
 import tempo
 import timeline
+import airloom
 import audio as A
 from audio import list_inputs
 from segment import QUALITY as SEG_QUALITY
@@ -3009,6 +3010,8 @@ def audio_section(app, meters=True):
             imgui.set_tooltip(f"{app.audio.lost} stopped sending sound (unplugged, or its driver reset?).\n"
                               "LumaTRX looks for it every few seconds and carries on as soon as it's back.\n"
                               "Pick another input (or Off) to stop waiting for it.")
+    label("Airloom")
+    airloom_status(app)
     label("React to")
     for row, keys in enumerate((("bass", "mid", "high", "all"), ("kick", "snare", "hat", "beat"),
                                 ("energy", "bright", "busy", "pan"))):
@@ -4051,13 +4054,29 @@ def audio_map_controls(app, f, key, a, w):
     a.setdefault("resp", None)
     label("Listens to")
     imgui.set_next_item_width(w)
-    _, a["band"] = imgui.combo("##aband", min(a.get("band", 0), len(A.SOURCES) - 1), [n for _k, n in A.SOURCES])
+    air_key = a.get("air") if airloom.is_key(a.get("air")) else None
+    band = min(a.get("band", 0), len(A.SOURCES) - 1)
+    preview = airloom_preview(app, air_key, a.get("air_name")) if air_key else A.SOURCES[band][1]
+    if imgui.begin_combo("##aband", preview, imgui.ComboFlags_.height_large):
+        for i, (_k, n) in enumerate(A.SOURCES):
+            if imgui.selectable(n, air_key is None and i == band)[0]:
+                band, air_key = i, None
+                a.pop("air", None)
+                a.pop("air_name", None)
+        picked = airloom_items(app, air_key, a.get("air_name"))
+        if picked:
+            a["air"], a["air_name"] = picked, app.airloom.names.get(airloom.split_key(picked)[1])
+            air_key = picked
+        imgui.end_combo()
+    a["band"] = band
     if imgui.is_item_hovered():
         imgui.set_tooltip("Bass / Mids / Highs / All: how loud that part of the sound is" + chr(10) +
                           "Kick / Snare / Hats / Big kicks: a pulse on each drum hit" + chr(10) +
                           "Beat: every beat of the tempo clock" + chr(10) +
-                          "Frequency range: just the part of the sound you pick")
-    if A.SOURCE_KEYS[min(a["band"], len(A.SOURCES) - 1)] == "range":
+                          "Frequency range: just the part of the sound you pick" + chr(10) +
+                          "Airloom: one loop, sample, group, input or instrument in Airloom (its level, or a" +
+                          chr(10) + "pulse on each of its hits). In Airloom tick Settings > Sync > Send to visuals.")
+    if air_key is None and A.SOURCE_KEYS[band] == "range":
         range_controls(app, a["rng"])
     label("Feel")
     bw = (w - 12) / 3
@@ -4482,19 +4501,83 @@ def music_controls(app, f):
     auto_button(app, f, None, "Response")
 
 
+def airloom_status(app):
+    """One line: whether Airloom's per-loop feed is arriving."""
+    air = app.airloom
+    col = AMBER if air.error else CYAN if air.connected else DIM
+    imgui.text_colored(col, f"{fa.ICON_FA_LINK if air.connected else fa.ICON_FA_LINK_SLASH}  {air.status()}")
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("Airloom (the live looper) can tell LumaTRX what each loop, sample, group and input is doing,\n"
+                          "so a slider can follow one loop instead of the whole mix (its menu > Listens to > Airloom).\n"
+                          "In Airloom tick Settings > Sync > Send to visuals. Nothing to set up here.")
+
+
+def airloom_preview(app, key, saved_name):
+    """What a "Listens to" box shows for an Airloom source: its name, and whether it's there right now."""
+    air = app.airloom
+    text = f"Airloom: {air.name_of(key, saved_name)}"
+    if not air.connected:
+        return text + "  (Airloom not running)"
+    return text if air.is_here(key) else text + "  (not in Airloom now)"
+
+
+def airloom_items(app, cur_key, saved_name):
+    """The Airloom part of a "Listens to" menu (inside its combo): every source Airloom is sending, under its group
+    or kind, each as its level or as a pulse on its hits. Returns the key picked, or None."""
+    air, picked = app.airloom, None
+    imgui.separator_text("AIRLOOM")
+    if not air.connected:
+        imgui.text_colored(AMBER if air.error else DIM, air.error or "Airloom not running")
+        if cur_key:
+            imgui.text_colored(DIM, f"Following {air.name_of(cur_key, saved_name)}: at rest until it's back")
+        else:
+            imgui.text_colored(DIM, "In Airloom: Settings > Sync > Send to visuals")
+        return None
+    if not air.sources:
+        imgui.text_colored(DIM, "Airloom is sending no loops yet")
+    avail = imgui.get_content_region_avail().x
+    hw = imgui.calc_text_size("hits").x + sc(14)
+    for head, srcs in air.grouped():
+        imgui.text_colored(DIM, head)
+        for s in srcs:
+            lk, hk = airloom.key_for(s["id"]), airloom.key_for(s["id"], "hits")
+            name = s["name"] if s["on"] else f"{s['name']}  (stopped)"
+            imgui.indent(sc(10))
+            if imgui.selectable(f"{name}##al{s['id']}", cur_key == lk, 0,
+                                V(max(avail - hw - sc(18), sc(60)), 0))[0]:
+                picked = lk
+            if imgui.is_item_hovered():
+                imgui.set_tooltip(f"Follow how loud {s['name']} is")
+            imgui.same_line(0, sc(4))
+            if imgui.selectable(f"hits##ah{s['id']}", cur_key == hk, 0, V(hw, 0))[0]:
+                picked = hk
+            if imgui.is_item_hovered():
+                imgui.set_tooltip(f"A pulse on each hit of {s['name']}")
+            imgui.unindent(sc(10))
+    return picked
+
+
 def listen_controls(app, f):
     """What an Audio-driven effect follows, and how quickly it reacts."""
     label("Listens to")
-    names = [f"Main setting ({A.SOURCE_NAMES[app.band]})"] + [n for _k, n in A.SOURCES]
-    cur = 0 if f.listen is None else A.SOURCE_KEYS.index(f.listen) + 1
-    changed, cur = imgui.combo("##listen", cur, names)
-    if changed:
-        f.listen = None if cur == 0 else A.SOURCE_KEYS[cur - 1]
+    names = [(None, f"Main setting ({A.SOURCE_NAMES[app.band]})")] + list(A.SOURCES)
+    air_key = f.listen if airloom.is_key(f.listen) else None
+    preview = (airloom_preview(app, air_key, f.listen_name) if air_key else
+               names[0][1] if f.listen is None else A.SOURCE_NAMES.get(f.listen, names[0][1]))
+    if imgui.begin_combo("##listen", preview, imgui.ComboFlags_.height_large):
+        for k, n in names:
+            if imgui.selectable(n, f.listen == k)[0]:
+                f.listen, f.listen_name = k, None
+        picked = airloom_items(app, air_key, f.listen_name)
+        if picked:
+            f.listen, f.listen_name = picked, app.airloom.names.get(airloom.split_key(picked)[1])
+        imgui.end_combo()
     if imgui.is_item_hovered():
         imgui.set_tooltip("Main setting: whatever React to (Audio card) is set to\n"
                           "Kick / Snare / Hats / Big kicks: a pulse on each hit\n"
                           "Beat: every beat of the tempo clock\n"
-                          "Frequency range: just the part of the sound you pick (e.g. only the vocals)")
+                          "Frequency range: just the part of the sound you pick (e.g. only the vocals)\n"
+                          "Airloom: one loop, sample, group, input or instrument in Airloom")
     if f.listen == "range":
         range_controls(app, f.rng)
     label("Response")

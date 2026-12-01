@@ -25,6 +25,8 @@ file. Build looks, line them up in a playlist and fire them live, on the beat.
 - **Person effects**: echo clones of you trailing in time, hologram, aura, and disintegrating into dust or embers.
 - **Music-driven**: follows any input or *what you hear* on the PC; a beat clock from the audio, tap tempo,
   manual BPM or MIDI clock from your DAW; timing in seconds, beats or bars.
+- **Airloom link**: with the Airloom looper on the same PC, a slider can follow one loop, sample, group or input
+  instead of the whole mix.
 - **Looks and playlist**: save whole setups as looks, crossfade or morph between them, auto-play by time or
   beats, import and export looks to share.
 - **Sources**: cameras, video files, images, whole screens and single windows at 30 or 60 fps, cropped and
@@ -267,6 +269,24 @@ Overlay effects (Light Rays, Light Leaks, Bubbles, Neon Shapes, Audio Visualizer
 **Scale** and **Rotate** about their Centre; the picture underneath stays put.
 Every wide slider also has a number box beside it for typing an exact value (Settings > Interface > Number boxes).
 
+## Airloom: follow one loop
+Airloom (the live looper, 0.9.26 or later) can tell LumaTRX what each of its loops, samples, groups,
+inputs and instruments is doing, so a visual can follow just the kick loop, or just the vocal input, instead of the
+whole mix. In Airloom tick **Settings > Sync > Send to visuals**; there's nothing to set up in LumaTRX. The Audio
+card shows *Airloom connected - N sources* while it's arriving (and a note pops up when Airloom connects or stops).
+
+Then in any slider's *Listens to* menu (or an Audio effect's own *Listens to*), under **Airloom**, pick a source by
+name (they're listed under their Airloom group, then groups, inputs, instruments and the master): click its name to
+follow how loud it is, or **hits** beside it for a pulse on each of its hits (a drum hit, a pluck). Feel, Response,
+Sensitivity, Threshold and Curve work as for any other sound. The choice is saved with the look (by the source's id,
+so renaming the loop in Airloom keeps the link).
+
+When Airloom isn't open, a slider set to one of its sources rests (as with silence) and the menu says *Airloom not
+running*; it moves again as soon as Airloom is back. A source that's gone from Airloom's set shows *not in Airloom
+now*. The link is numbers, not sound (levels, hits, the beat), sent on this PC only (UDP port 9123), about 30 times a
+second; Airloom's `docs/visuals-feed.md` describes it. If another program already uses port 9123, the Audio card
+says so and everything else carries on.
+
 ## Automation: sliders that move on their own
 The same wave button (lit cyan while it moves) offers, besides Audio:
 - **Waves:** Sine, Triangle, Ramp up / down, Square, Random steps, Smooth random, every so many seconds, beats or bars.
@@ -476,7 +496,8 @@ looks, settings and MIDI links in `%APPDATA%\LumaTRX` (kept on uninstall). Check
 on, writes `%TEMP%\LumaTRXSelftest\selftest.json`, and quits, without touching your own looks.
 
 Tests: `.venv\Scripts\python -m unittest discover tests` runs the automated checks (safe saving, look and playlist
-imports including damaged and hostile files, crop cleaning, background removal recovering from errors). They run on
+imports including damaged and hostile files, crop cleaning, background removal recovering from errors, the Airloom
+link). They run on
 a throwaway data folder, never your own looks.
 
 ## License
